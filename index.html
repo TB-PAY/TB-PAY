@@ -5041,13 +5041,17 @@
       };
     }
 
+    function normalizeSupabaseUser(user) {
+      return user ? Object.assign({}, user, { uid: user.id }) : null;
+    }
+
     function createSupabaseAuth() {
       return {
         get currentUser() { return cloudAuthUser; },
         signInWithEmailAndPassword: async function (email, password) {
           var result = await supabaseClient.auth.signInWithPassword({ email: email, password: password });
           if (result.error) throw result.error;
-          cloudAuthUser = result.data.user;
+          cloudAuthUser = normalizeSupabaseUser(result.data.user);
           return { user: cloudAuthUser };
         },
         signOut: async function () {
@@ -5058,7 +5062,7 @@
         setPersistence: function () { return Promise.resolve(); },
         onAuthStateChanged: function (callback) {
           var result = supabaseClient.auth.onAuthStateChange(function (_event, session) {
-            cloudAuthUser = session ? session.user : null;
+            cloudAuthUser = normalizeSupabaseUser(session && session.user);
             setTimeout(function () { callback(cloudAuthUser); }, 0);
           });
           return function () { result.data.subscription.unsubscribe(); };
@@ -5066,7 +5070,7 @@
         reauthenticate: async function (email, password) {
           var result = await supabaseClient.auth.signInWithPassword({ email: email, password: password });
           if (result.error) throw result.error;
-          cloudAuthUser = result.data.user;
+          cloudAuthUser = normalizeSupabaseUser(result.data.user);
           return cloudAuthUser;
         }
       };
@@ -5499,7 +5503,7 @@
       }
       var sessionResult = await supabaseClient.auth.getSession();
       if (sessionResult.error) throw sessionResult.error;
-      cloudAuthUser = sessionResult.data.session ? sessionResult.data.session.user : null;
+      cloudAuthUser = normalizeSupabaseUser(sessionResult.data.session && sessionResult.data.session.user);
       if (cloudAuth.currentUser) await restoreCloudSession(cloudAuth.currentUser);
     }
 
