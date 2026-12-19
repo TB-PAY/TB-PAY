@@ -6,7 +6,6 @@
   <title>TB PAY - Payment Gateway & Admin Portal</title>
   <!-- Non-blocking QR Decoder library -->
   <script defer src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.min.js"></script>
-  <script defer src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
   <style>
     /* =========================================================================
        CORE RESET & SYSTEM FINTECH TYPOGRAPHY
@@ -586,7 +585,7 @@
       .topbar-btn {
         display: none;
       }
-      .cloud-sync-button {
+      .local-sync-button {
         display: inline-flex;
       }
       .topbar-badge {
@@ -1139,18 +1138,18 @@
       </div>
 
       <button id="loginSubmitBtn" class="el-btn el-btn-primary" onclick="handleLoginStep()">Sign In</button>
+      <p style="font-size:12px;color:#92400e;line-height:1.5;margin:12px 0 0;">Local-only demo mode: accounts and records stay in this browser and are not protected by a server.</p>
     </div>
 
-    <div id="authenticatorStepCard" class="auth-card hidden">
-      <div class="brand-title-row"><span class="brand-title-text">Set up Google Authenticator</span></div>
-      <p id="authenticatorInstructions" style="font-size:13px;color:#606266;line-height:1.55;"></p>
-      <img id="authenticatorQr" class="hidden" alt="Authenticator setup QR code" style="display:block;width:190px;height:190px;margin:12px auto;" />
-      <p id="authenticatorSecretRow" class="hidden" style="font-size:12px;color:#606266;">Manual setup key: <code id="authenticatorSecret" class="mono" style="overflow-wrap:anywhere;"></code></p>
+    <div id="localAdminSetupCard" class="auth-card hidden">
+      <div class="brand-title-row"><span class="brand-title-text">Create Local Admin Account</span></div>
+      <p style="font-size:13px;color:#92400e;line-height:1.55;">This demo account exists only in this browser. Choose a long password and do not use it for a real financial service.</p>
+      <div class="input-group"><input id="localAdminEmail" type="email" class="el-input" placeholder="Admin email" autocomplete="username" /></div>
       <div class="input-group">
-        <input id="authenticatorCode" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" class="el-input" placeholder="6-digit authenticator code" />
+        <input id="localAdminPassword" type="password" class="el-input" placeholder="Create password (12+ characters)" autocomplete="new-password" />
       </div>
-      <button id="authenticatorVerifyButton" class="el-btn el-btn-primary" onclick="verifyAuthenticatorAndContinue()">Verify and continue</button>
-      <button type="button" class="el-btn el-btn-secondary" onclick="cancelAuthenticatorSetup()">Cancel sign-in</button>
+      <div class="input-group"><input id="localAdminPasswordConfirm" type="password" class="el-input" placeholder="Confirm password" autocomplete="new-password" /></div>
+      <button class="el-btn el-btn-primary" onclick="createLocalAdminAccount()">Create local admin account</button>
     </div>
 
   </div>
@@ -1357,30 +1356,17 @@
        6. COMPLETE SELF-CONTAINED APPLICATION LOGIC
        ======================================================================= -->
   <script>
-    const supabaseConfig = {
-      url: 'https://hiwugfsgpradkufakzjt.supabase.co',
-      publishableKey: 'sb_publishable_f-dgEqIlzTmsEosLh9yaXw_w0LNRMnG'
-    };
-
     // =========================================================================
-    // A. CENTRALIZED APPLICATION STATE + LOCAL CACHE / CLOUD SYNC
+    // A. CENTRALIZED APPLICATION STATE + LOCAL-ONLY STORAGE
     // =========================================================================
     var STORAGE_KEY = 'TBPAY_GATEWAY_STATE_V3';
+    var LOCAL_ACCOUNTS_KEY = 'TBPAY_LOCAL_ACCOUNTS_V1';
     var UTR_ALERT_KEY = 'TBPAY_UTR_LIVE_EVENT';
-    var cloudAuth = null;
-    var cloudStore = null;
-    var cloudProfile = null;
-    var pendingAuthenticatorLogin = null;
-    var cloudListeners = [];
-    var cloudStoreReady = false;
-    var cloudWriteCache = {};
-    var cloudInitAttempts = 0;
-    var cloudPersistenceReady = Promise.resolve();
-    var cloudAuthObserverRegistered = false;
-    var cloudLoginInProgress = false;
-    var cloudSessionRestoreInProgress = false;
-    var cloudSyncReady = false;
-    var cloudSaveQueue = Promise.resolve();
+    var localAuth = null;
+    var localStore = null;
+    var localProfile = null;
+    var localStoreReady = false;
+    var localSyncReady = false;
     var lastHandledUtrEventId = '';
     var tbPayChannel = null;
     try {
@@ -1388,6 +1374,101 @@
         tbPayChannel = new BroadcastChannel('TBPAY_REALTIME_SYNC');
       }
     } catch (e) {}
+
+    function readLocalAccounts() {
+      try {
+        var accounts = JSON.parse(localStorage.getItem(LOCAL_ACCOUNTS_KEY) || '[]');
+        return Array.isArray(accounts) ? accounts : [];
+      } catch (error) {
+        console.error('Unable to read local demo accounts.', error);
+        throw error;
+      }
+    }
+
+    function writeLocalAccounts(accounts) {
+      localStorage.setItem(LOCAL_ACCOUNTS_KEY, JSON.stringify(accounts));
+    }
+
+    function bytesToHex(bytes) {
+      return Array.prototype.map.call(bytes, function (byte) {
+        return byte.toString(16).padStart(2, '0');
+      }).join('');
+    }
+
+    async function hashLocalSecret(secret, salt) {
+      var key = await crypto.subtle.importKey(
+        'raw',
+        new TextEncoder().encode(secret),
+        'PBKDF2',
+        false,
+        ['deriveBits']
+      );
+      var bits = await crypto.subtle.deriveBits({
+        name: 'PBKDF2',
+        salt: Uint8Array.from(salt.match(/.{2}/g).map(function (part) { return parseInt(part, 16); })),
+        iterations: 210000,
+        hash: 'SHA-256'
+      }, key, 256);
+      return bytesToHex(new Uint8Array(bits));
+    }
+
+    async function makeLocalSecret(secret) {
+      var salt = bytesToHex(crypto.getRandomValues(new Uint8Array(16)));
+      return { salt: salt, hash: await hashLocalSecret(secret, salt) };
+    }
+
+    function initializeLocalMode() {
+      localAuth = createLocalAuth();
+      localStore = createLocalStore();
+      localSyncReady = false;
+      localStoreReady = false;
+      if (readLocalAccounts().some(function (account) { return account.role === 'admin'; })) {
+        document.getElementById('loginStepCard').classList.remove('hidden');
+      } else {
+        document.getElementById('loginStepCard').classList.add('hidden');
+        document.getElementById('localAdminSetupCard').classList.remove('hidden');
+      }
+    }
+
+    async function createLocalAdminAccount() {
+      var email = (document.getElementById('localAdminEmail').value || '').trim().toLowerCase();
+      var password = document.getElementById('localAdminPassword').value || '';
+      var confirmation = document.getElementById('localAdminPasswordConfirm').value || '';
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        showToast('Enter a valid admin email.', true);
+        return;
+      }
+      if (password.length < 12) {
+        showToast('Use an admin password with at least 12 characters.', true);
+        return;
+      }
+      if (password !== confirmation) {
+        showToast('The passwords do not match.', true);
+        return;
+      }
+      try {
+        var accounts = readLocalAccounts();
+        if (accounts.some(function (account) { return account.role === 'admin'; })) {
+          throw new Error('A local admin account already exists in this browser.');
+        }
+        var credential = await makeLocalSecret(password);
+        accounts.push({
+          uid: 'local-admin',
+          email: email,
+          role: 'admin',
+          passwordSalt: credential.salt,
+          passwordHash: credential.hash
+        });
+        writeLocalAccounts(accounts);
+        document.getElementById('localAdminSetupCard').classList.add('hidden');
+        document.getElementById('loginUsername').value = email;
+        document.getElementById('loginStepCard').classList.remove('hidden');
+        showToast('Local admin account created. Sign in with the email and password.');
+      } catch (error) {
+        console.error('Could not create the local admin account.', error);
+        showToast(error.message || 'Could not create the local admin account.', true);
+      }
+    }
 
     function playAdminDoubleBeep() {
       try {
@@ -1453,7 +1534,6 @@
     }
 
     function syncLiveStateFromStorage(utrPayload) {
-      if (cloudSyncReady) return;
       var fresh = loadPersistedState();
       var prevSerialized = JSON.stringify({
         p: APP_STATE.payInOrders,
@@ -1659,10 +1739,10 @@
         id: 'ACT-' + Date.now() + '-' + Math.random().toString(36).slice(2, 10),
         action: action,
         actor: isAdmin ? 'Admin' : 'Merchant',
-        actorId: cloudAuth && cloudAuth.currentUser
-          ? cloudAuth.currentUser.uid
+        actorId: localAuth && localAuth.currentUser
+          ? localAuth.currentUser.uid
           : (APP_STATE.currentUserId || merchantId || ''),
-        actorUid: cloudAuth && cloudAuth.currentUser ? cloudAuth.currentUser.uid : '',
+        actorUid: localAuth && localAuth.currentUser ? localAuth.currentUser.uid : '',
         merchantId: merchantId || (isAdmin ? '' : APP_STATE.currentUserId),
         beforeBalance: Number(beforeBalance || 0),
         afterBalance: Number(afterBalance || 0),
@@ -1720,10 +1800,9 @@
         throw e;
       }
       if (tbPayChannel) tbPayChannel.postMessage({ type: 'STATE_UPDATED', ts: Date.now() });
-      queueCloudSave(snapshot);
     }
 
-    function updateCloudSyncButton() {
+    function updateLocalSyncButton() {
       return;
     }
 
@@ -1994,7 +2073,7 @@
         if (APP_STATE.role === 'admin') {
           document.getElementById('roleModeBadge').textContent = 'Super Admin';
           document.getElementById('topbarAccountLabel').textContent =
-            (cloudAuth.currentUser && cloudAuth.currentUser.email) || 'Administrator';
+            (localAuth.currentUser && localAuth.currentUser.email) || 'Administrator';
           APP_STATE.openTabs = ['admin_dashboard'];
           APP_STATE.activeTab = 'admin_dashboard';
         } else {
@@ -2007,7 +2086,7 @@
 
         renderShell();
         renderAllBackgrounds();
-        updateCloudSyncButton();
+        updateLocalSyncButton();
 
         if (APP_STATE.role === 'admin') {
           try {
@@ -2051,213 +2130,33 @@
         return;
       }
 
-      if (!cloudAuth || !cloudStore || !isCloudConfigured()) {
-        showToast('Supabase is not configured. Add your Supabase web config and try again.', true);
-        refreshCaptcha();
-        return;
-      }
-
-      cloudLoginInProgress = true;
-      var merchantIdLogin = idVal.indexOf('@') === -1;
-      var authEmail = merchantIdLogin
-        ? idVal.toLowerCase() + '@tbpay.local'
-        : idVal.toLowerCase();
       try {
-        await cloudPersistenceReady;
-        var credential = await cloudAuth.signInWithEmailAndPassword(authEmail, passVal);
-        var profileSnapshot = await cloudStore.collection('users').doc(credential.user.uid).get();
-        if (!profileSnapshot.exists) {
-          await cloudAuth.signOut();
-          throw new Error('Your Supabase user profile has not been provisioned. Login UID: ' + credential.user.uid);
-        }
-
-        var profile = profileSnapshot.data() || {};
-        if (profile.role !== 'admin' && profile.role !== 'merchant') {
-          await cloudAuth.signOut();
-          throw new Error('Your Supabase user profile has an invalid role.');
-        }
-        if (profile.role === 'merchant' && !profile.merchantId) {
-          await cloudAuth.signOut();
-          throw new Error('Your merchant profile is missing its merchantId.');
-        }
-
-        await beginAuthenticatorLogin(credential.user, profile);
-      } catch (error) {
-        cloudLoginInProgress = false;
-        console.error('Supabase sign-in failed.', error);
-        if (cloudAuth.currentUser && !cloudSyncReady) {
-          cloudProfile = null;
-          stopCloudListeners();
-          await cloudAuth.signOut();
-        }
-        var signInErrorCode = error && error.code ? ' (' + error.code + ')' : '';
-        var knownSetupError = error.message && (
-          error.message.indexOf('Your Supabase user profile has not been provisioned.') === 0 ||
-          error.message.indexOf('Your Supabase user profile has an invalid role.') === 0 ||
-          error.message.indexOf('Your merchant profile is missing its merchantId.') === 0 ||
-          error.message.indexOf('Your merchant record has not been provisioned.') === 0 ||
-          error.message.indexOf('Supabase denied ') === 0
-        );
-        var signInMessage = error.code === '22P02'
-          ? 'Supabase database error: ' + (error.message || 'invalid database value') + '. Verify the SQL setup and admin profile.'
-          : knownSetupError
-          ? error.message
-          : merchantIdLogin && error.code === 'invalid_credentials'
-            ? 'Invalid Merchant ID or password. Merchant ID sign-in uses Supabase Auth email ' + authEmail + '; verify that this account and its tbpay_profiles merchant mapping exist.'
-            : 'Sign-in failed. Check your email, password, and Supabase user profile.';
-        showToast(signInMessage + signInErrorCode, true);
-        refreshCaptcha();
-      }
-    }
-
-    async function beginAuthenticatorLogin(user, profile) {
-      var { data: factorData, error: factorError } = await supabaseClient.auth.mfa.listFactors();
-      if (factorError) throw factorError;
-      var verifiedFactor = (factorData.totp || []).find(function (factor) {
-        return factor.status === 'verified';
-      });
-      var factorId;
-      var qrCode = '';
-      var secret = '';
-
-      if (verifiedFactor) {
-        factorId = verifiedFactor.id;
-      } else {
-        var unverifiedFactors = (factorData.totp || []).filter(function (factor) {
-          return factor.status !== 'verified';
-        });
-        for (var factorIndex = 0; factorIndex < unverifiedFactors.length; factorIndex++) {
-          var removeResult = await supabaseClient.auth.mfa.unenroll({ factorId: unverifiedFactors[factorIndex].id });
-          if (removeResult.error) throw removeResult.error;
-        }
-        var enrolled = await supabaseClient.auth.mfa.enroll({
-          factorType: 'totp',
-          friendlyName: 'TB PAY Authenticator'
-        });
-        if (enrolled.error) throw enrolled.error;
-        factorId = enrolled.data.id;
-        qrCode = enrolled.data.totp.qr_code;
-        secret = enrolled.data.totp.secret;
-      }
-
-      pendingAuthenticatorLogin = { user: user, profile: profile, factorId: factorId };
-      document.getElementById('loginStepCard').classList.add('hidden');
-      document.getElementById('authenticatorStepCard').classList.remove('hidden');
-      document.getElementById('authenticatorCode').value = '';
-      var qr = document.getElementById('authenticatorQr');
-      var secretRow = document.getElementById('authenticatorSecretRow');
-      var instructions = document.getElementById('authenticatorInstructions');
-      if (qrCode) {
-        qr.src = /^data:image\//i.test(qrCode)
-          ? qrCode
-          : 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(qrCode);
-        qr.classList.remove('hidden');
-        secretRow.classList.remove('hidden');
-        document.getElementById('authenticatorSecret').textContent = secret;
-        instructions.textContent = 'Scan this QR code with Google Authenticator or another TOTP app, then enter the 6-digit code it displays.';
-      } else {
-        qr.removeAttribute('src');
-        qr.classList.add('hidden');
-        secretRow.classList.add('hidden');
-        document.getElementById('authenticatorSecret').textContent = '';
-        instructions.textContent = 'Enter the 6-digit code from your authenticator app to finish signing in.';
-      }
-    }
-
-    async function verifyAuthenticatorAndContinue() {
-      if (!pendingAuthenticatorLogin) return;
-      var code = (document.getElementById('authenticatorCode').value || '').replace(/\s/g, '');
-      if (!/^\d{6}$/.test(code)) {
-        showToast('Enter the current 6-digit authenticator code.', true);
-        return;
-      }
-
-      var button = document.getElementById('authenticatorVerifyButton');
-      var verificationComplete = false;
-      button.disabled = true;
-      try {
-        var result = await supabaseClient.auth.mfa.challengeAndVerify({
-          factorId: pendingAuthenticatorLogin.factorId,
-          code: code
-        });
-        if (result.error) throw result.error;
-        var assurance = await supabaseClient.auth.mfa.getAuthenticatorAssuranceLevel();
-        if (assurance.error) throw assurance.error;
-        if (!assurance.data || assurance.data.currentLevel !== 'aal2') {
-          throw new Error('Authenticator verification did not establish a secure session. Try again.');
-        }
-        verificationComplete = true;
-
-        var login = pendingAuthenticatorLogin;
-        if (login.profile.role === 'merchant') {
-          var firstLoginResult = await supabaseClient.rpc('tbpay_complete_first_login');
-          if (firstLoginResult.error) throw firstLoginResult.error;
-        }
-        pendingAuthenticatorLogin = null;
-        document.getElementById('authenticatorStepCard').classList.add('hidden');
-        document.getElementById('authenticatorQr').removeAttribute('src');
-        document.getElementById('authenticatorSecret').textContent = '';
-        document.getElementById('authenticatorCode').value = '';
-        cloudProfile = {
-          uid: login.user.id,
-          email: login.user.email || '',
-          role: login.profile.role,
-          merchantId: login.profile.merchantId || ''
+        var credential = await localAuth.signInWithEmailAndPassword(idVal, passVal);
+        var account = credential.user;
+        localProfile = {
+          uid: account.uid,
+          email: account.email,
+          role: account.role,
+          merchantId: account.merchantId || ''
         };
-        await loadCloudState(cloudProfile);
-        APP_STATE.adminCreds.id = cloudProfile.email;
+        APP_STATE.adminCreds.id = account.email;
+        await loadLocalState(localProfile);
         completeAuthenticatedLogin(
-          cloudProfile.role,
-          cloudProfile.role === 'admin' ? cloudProfile.email : cloudProfile.merchantId
+          localProfile.role,
+          localProfile.role === 'admin' ? localProfile.email : localProfile.merchantId
         );
-        cloudLoginInProgress = false;
       } catch (error) {
-        console.error('Authenticator verification failed.', error);
-        if (verificationComplete) {
-          pendingAuthenticatorLogin = null;
-          cloudProfile = null;
-          stopCloudListeners();
-          cloudSyncReady = false;
-          cloudStoreReady = false;
-          cloudLoginInProgress = false;
-          try {
-            await cloudAuth.signOut();
-          } catch (signOutError) {
-            console.error('Could not sign out after failed data loading.', signOutError);
-          }
-          document.getElementById('authenticatorStepCard').classList.add('hidden');
-          document.getElementById('authenticatorQr').removeAttribute('src');
-          document.getElementById('authenticatorSecret').textContent = '';
-          document.getElementById('authenticatorCode').value = '';
-          document.getElementById('loginStepCard').classList.remove('hidden');
-        }
-        showToast(error.message || 'Authenticator verification failed. Check the code and try again.', true);
-      } finally {
-        button.disabled = false;
-      }
-    }
-
-    async function cancelAuthenticatorSetup() {
-      pendingAuthenticatorLogin = null;
-      document.getElementById('authenticatorStepCard').classList.add('hidden');
-      document.getElementById('authenticatorQr').removeAttribute('src');
-      document.getElementById('authenticatorSecret').textContent = '';
-      document.getElementById('authenticatorCode').value = '';
-      document.getElementById('loginStepCard').classList.remove('hidden');
-      cloudProfile = null;
-      cloudLoginInProgress = false;
-      try {
-        await cloudAuth.signOut();
-      } catch (error) {
-        console.error('Could not cancel authenticator setup cleanly.', error);
+        console.error('Local demo sign-in failed.', error);
+        showToast(error.message || 'Sign-in failed. Check your local account and password.', true);
+        refreshCaptcha();
       }
     }
 
     async function logoutUser() {
       try {
-        await signOutCloudAccount();
+        await signOutLocalAccount();
       } catch (error) {
-        console.error('Unable to sign out of Supabase.', error);
+        console.error('Unable to sign out of the local account.', error);
         showToast('Sign-out failed. Close this browser on shared devices.', true);
       }
       document.getElementById('appShell').classList.add('hidden');
@@ -3177,18 +3076,19 @@
       renderViewportContent();
     }
 
-    function verifyWithdrawalAuthenticator(merchant, pinCode) {
-      var user = cloudAuth && cloudAuth.currentUser;
-      if (!user || !user.uid || !/^\d{10}$/.test(String(pinCode || ''))) return Promise.resolve(false);
-      return supabaseClient.rpc('tbpay_verify_payment_password', {
-        p_password: String(pinCode)
-      }).then(function (result) {
-        if (result.error) throw result.error;
-        return result.data === true;
-      }).catch(function (error) {
-        console.error('Payment password verification failed before payout.', error);
+    async function verifyPaymentPin(merchant, pinCode) {
+      var user = localAuth && localAuth.currentUser;
+      if (!user || !user.uid || !/^(?:\d{6}|\d{10})$/.test(String(pinCode || ''))) return false;
+      try {
+        var account = readLocalAccounts().find(function (entry) {
+          return entry.role === 'merchant' && entry.merchantId === merchant.id;
+        });
+        if (!account || !account.paymentPinHash) return false;
+        return (await hashLocalSecret(String(pinCode), account.paymentPinSalt)) === account.paymentPinHash;
+      } catch (error) {
+        console.error('Local payment PIN verification failed.', error);
         return false;
-      });
+      }
     }
 
     function submitWithdrawalRequest() {
@@ -3230,9 +3130,9 @@
       var btn = document.getElementById('submitBankWdBtn');
       if (btn) btn.disabled = true;
 
-      verifyWithdrawalAuthenticator(m, pin).then(function (isValidTotp) {
+      verifyPaymentPin(m, pin).then(function (isValidPin) {
         if (btn) btn.disabled = false;
-        if (!isValidTotp) {
+        if (!isValidPin) {
           showToast('Payment password is incorrect or unavailable.', true);
           return;
         }
@@ -3382,9 +3282,9 @@
       var usdtBtn = document.getElementById('submitUsdtWdBtn');
       if (usdtBtn) usdtBtn.disabled = true;
 
-      verifyWithdrawalAuthenticator(m, pin).then(function (isValidTotp) {
+      verifyPaymentPin(m, pin).then(function (isValidPin) {
         if (usdtBtn) usdtBtn.disabled = false;
-        if (!isValidTotp) {
+        if (!isValidPin) {
           showToast('Payment password is incorrect or unavailable.', true);
           return;
         }
@@ -3513,9 +3413,9 @@
 
     async function handleMerchantChangeLoginPassword() {
       var m = getCurrentMerchant();
-      var user = cloudAuth && cloudAuth.currentUser;
+      var user = localAuth && localAuth.currentUser;
       if (!m || !user || !user.email) {
-        showToast('Sign in with Supabase Authentication before changing your password.', true);
+        showToast('Sign in to change your local demo password.', true);
         return;
       }
       var curVal = (document.getElementById('curLoginPassInput').value || '').trim();
@@ -3536,15 +3436,14 @@
       }
 
       try {
-        await cloudAuth.reauthenticate(user.email, curVal);
-        var updateResult = await supabaseClient.auth.updateUser({ password: newVal });
-        if (updateResult.error) throw updateResult.error;
-        recordActivity('Password Updated', m.id, m.balance, m.balance, { credential: 'supabase-auth' });
+        await localAuth.reauthenticate(user.email, curVal);
+        await localAuth.updatePassword(newVal);
+        recordActivity('Password Updated', m.id, m.balance, m.balance, { credential: 'local-demo' });
         savePersistedState();
-        showToast('Supabase Authentication password updated.');
+        showToast('Local demo password updated.');
         renderViewportContent();
       } catch (error) {
-        console.error('Unable to update the Supabase Authentication password.', error);
+        console.error('Unable to update the local demo password.', error);
         showToast('Password update failed. Check your current password and try again.', true);
       }
     }
@@ -3554,7 +3453,7 @@
       var currentPassword = (document.getElementById('curPaymentPassInput').value || '').trim();
       var newPassword = (document.getElementById('newPaymentPassInput').value || '').trim();
       var confirmPassword = (document.getElementById('confirmPaymentPassInput').value || '').trim();
-      if (!merchant || !cloudAuth || !cloudAuth.currentUser) {
+      if (!merchant || !localAuth || !localAuth.currentUser) {
         showToast('Sign in to update the payment password.', true);
         return;
       }
@@ -3567,15 +3466,20 @@
         return;
       }
       try {
-        var result = await supabaseClient.rpc('tbpay_change_payment_password', {
-          p_current_password: currentPassword,
-          p_new_password: newPassword
+        var accounts = readLocalAccounts();
+        var accountIndex = accounts.findIndex(function (entry) {
+          return entry.role === 'merchant' && entry.merchantId === merchant.id;
         });
-        if (result.error) throw result.error;
-        if (result.data !== true) {
+        var account = accountIndex === -1 ? null : accounts[accountIndex];
+        if (!account || !account.paymentPinHash ||
+            (await hashLocalSecret(currentPassword, account.paymentPinSalt)) !== account.paymentPinHash) {
           showToast('Current payment password is incorrect or temporarily locked.', true);
           return;
         }
+        var newCredential = await makeLocalSecret(newPassword);
+        account.paymentPinSalt = newCredential.salt;
+        account.paymentPinHash = newCredential.hash;
+        writeLocalAccounts(accounts);
         recordActivity('Payment Password Updated', merchant.id, merchant.balance, merchant.balance);
         savePersistedState();
         showToast('Payment password updated.');
@@ -3859,7 +3763,7 @@
             '<div><label style="font-size:12.5px;color:#606266;">Pay-in Fee (%)</label><input id="edMInFee" type="number" step="0.1" class="form-field tabular-nums" value="' + m.payInFee + '" /></div>' +
             '<div><label style="font-size:12.5px;color:#606266;">Payout Fee (%)</label><input id="edMOutFee" type="number" step="0.1" class="form-field tabular-nums" value="' + m.payoutFee + '" /></div>' +
           '</div>' +
-          '<p style="font-size:12px;color:#92400e;line-height:1.5;">Gateway API secrets cannot be stored in this static app or Supabase. Configure them in a trusted backend.</p>' +
+          '<p style="font-size:12px;color:#92400e;line-height:1.5;">Gateway API secrets cannot be stored safely in this browser-only demo. Configure them in a trusted backend.</p>' +
           '<div style="display:flex;justify-content:flex-end;gap:8px;">' +
             '<button class="btn btn-outline" onclick="closeModal()">Cancel</button>' +
             '<button class="btn btn-blue" onclick="saveMerchantEdits(' + idx + ')">Save Changes</button>' +
@@ -4256,19 +4160,22 @@
       reader.readAsDataURL(file);
     }
 
-    // Option 6: Supabase Authentication account settings
+    // Option 6: local demo account settings
     function renderAdminSettings() {
       return '<div class="card" style="max-width:540px;">' +
-        '<div class="card-header">6. Administrator Authentication</div>' +
+        '<div class="card-header">6. Local Demo Account</div>' +
         '<div class="card-body">' +
-          '<p style="font-size:13px;color:#606266;line-height:1.55;">Administrator sign-in is managed by Supabase Authentication. Change passwords in Supabase Console. This app never stores an administrator password or PIN; use a trusted MFA enrollment flow if your project requires multi-factor sign-in.</p>' +
-          '<p style="font-size:12px;color:#b45309;line-height:1.55;">Assign roles only by inserting the authenticated user UID into <code>public.tbpay_profiles</code> in Supabase. Client-side role changes are blocked by row-level security.</p>' +
+          '<p style="font-size:13px;color:#92400e;line-height:1.55;">This browser-only demo is not suitable for real payments. Accounts and data are stored on this device only; there is no server authentication, multi-factor protection, or cross-device backup.</p>' +
+          '<label>Current admin password<input id="localAdminCurrentPassword" type="password" class="form-field" autocomplete="current-password" /></label>' +
+          '<label style="display:block;margin-top:10px;">New admin password<input id="localAdminNewPassword" type="password" class="form-field" autocomplete="new-password" /></label>' +
+          '<label style="display:block;margin-top:10px;">Confirm new password<input id="localAdminConfirmPassword" type="password" class="form-field" autocomplete="new-password" /></label>' +
+          '<button class="btn btn-blue" style="margin-top:12px;" onclick="handleLocalAdminPasswordChange()">Change local password</button>' +
         '</div>' +
       '</div>' +
       '<div class="card" style="max-width:720px;margin-top:16px;">' +
         '<div class="card-header">Upstream Gateway Configuration</div>' +
         '<div class="card-body">' +
-          '<p style="font-size:12px;color:#92400e;line-height:1.55;">Only non-secret metadata is synced to <code>admin_config/gateway</code>. API keys must be stored and used by a trusted backend, never in Supabase or this browser app.</p>' +
+          '<p style="font-size:12px;color:#92400e;line-height:1.55;">Gateway settings are saved only in this browser. Do not enter secret API keys in this demo.</p>' +
           '<label>Merchant ID<input id="gatewayMerchantId" class="form-field" value="' + escapeHtml((APP_STATE.gatewayConfig || {}).merchantId || '') + '" /></label>' +
           '<label style="display:block;margin-top:10px;">Display name<input id="gatewayDisplayName" class="form-field" value="' + escapeHtml((APP_STATE.gatewayConfig || {}).displayName || '') + '" /></label>' +
           '<label style="display:block;margin-top:10px;">HTTPS endpoint<input id="gatewayEndpoint" class="form-field" type="url" value="' + escapeHtml((APP_STATE.gatewayConfig || {}).endpoint || '') + '" /></label>' +
@@ -4278,7 +4185,7 @@
       '<div class="card" style="max-width:720px;margin-top:16px;">' +
         '<div class="card-header">Persistent Data Backup &amp; Controls</div>' +
         '<div class="card-body">' +
-          '<p style="font-size:12.5px;color:#606266;line-height:1.55;">Financial records sync through Supabase and are cached locally. JSON backup includes transaction history, wallet balances, saved beneficiaries, ledger and audit entries, but never authentication passwords or gateway API keys.</p>' +
+          '<p style="font-size:12.5px;color:#606266;line-height:1.55;">Records are saved only in this browser. Export a JSON backup regularly; the backup includes transaction history, balances, saved beneficiaries, ledger and audit entries.</p>' +
           '<div style="display:flex;gap:8px;flex-wrap:wrap;">' +
             '<button class="btn btn-blue" onclick="exportFullActivity(\'json\')">Export Full History (JSON)</button>' +
             '<button class="btn btn-outline" onclick="exportFullActivity(\'csv\')">Export Full History (CSV)</button>' +
@@ -4290,7 +4197,7 @@
     }
 
     function saveGatewayConfig() {
-      if (!cloudProfileIsAdmin()) {
+      if (!localProfileIsAdmin()) {
         showToast('Only an authenticated administrator can change gateway settings.', true);
         return;
       }
@@ -4305,7 +4212,28 @@
         endpoint: endpoint
       };
       savePersistedState();
-      showToast('Gateway metadata saved. API keys are not stored in Supabase.');
+      showToast('Gateway settings saved to this browser.');
+    }
+
+    async function handleLocalAdminPasswordChange() {
+      var currentPassword = document.getElementById('localAdminCurrentPassword').value || '';
+      var newPassword = document.getElementById('localAdminNewPassword').value || '';
+      var confirmation = document.getElementById('localAdminConfirmPassword').value || '';
+      if (newPassword.length < 12 || newPassword !== confirmation) {
+        showToast('New passwords must match and contain at least 12 characters.', true);
+        return;
+      }
+      try {
+        await localAuth.reauthenticate(localAuth.currentUser.email, currentPassword);
+        await localAuth.updatePassword(newPassword);
+        showToast('Local admin password changed.');
+        document.getElementById('localAdminCurrentPassword').value = '';
+        document.getElementById('localAdminNewPassword').value = '';
+        document.getElementById('localAdminConfirmPassword').value = '';
+      } catch (error) {
+        console.error('Unable to change local admin password.', error);
+        showToast('Could not change the local admin password. Check the current password.', true);
+      }
     }
 
     function downloadDataFile(filename, contents, mimeType) {
@@ -4440,7 +4368,7 @@
       APP_STATE.activityLog = auditHistory;
       recordActivity('Demo Data Reset', '', 0, 0);
       savePersistedState();
-      APP_STATE.adminCreds.id = (cloudAuth.currentUser && cloudAuth.currentUser.email) || '';
+      APP_STATE.adminCreds.id = (localAuth.currentUser && localAuth.currentUser.email) || '';
       var accountLabel = document.getElementById('topbarAccountLabel');
       if (accountLabel) accountLabel.textContent = APP_STATE.adminCreds.id;
       renderShell();
@@ -4448,7 +4376,7 @@
     }
 
     function saveAdminCredentials() {
-      showToast('Manage administrator credentials in Supabase Authentication.', true);
+      navigateTo('admin_settings');
     }
 
     // Generate an 8-digit merchant ID with a cryptographically secure random source.
@@ -4463,11 +4391,26 @@
           continue;
         }
         var candidate = String(40000000 + (random[0] % range));
-        if (!APP_STATE.merchants.some(function (merchant) { return merchant.id === candidate; })) {
+        var existsInAccounts = readLocalAccounts().some(function (account) {
+          return account.merchantId === candidate;
+        });
+        if (!existsInAccounts && !APP_STATE.merchants.some(function (merchant) { return merchant.id === candidate; })) {
           return candidate;
         }
       }
       throw new Error('Could not generate an available Merchant ID. Try again.');
+    }
+
+    function generateLocalRandomString(length, alphabet) {
+      var output = '';
+      var cutoff = Math.floor(256 / alphabet.length) * alphabet.length;
+      while (output.length < length) {
+        var bytes = crypto.getRandomValues(new Uint8Array(length - output.length + 8));
+        for (var i = 0; i < bytes.length && output.length < length; i++) {
+          if (bytes[i] < cutoff) output += alphabet.charAt(bytes[i] % alphabet.length);
+        }
+      }
+      return output;
     }
 
     function generateRandomHex32() {
@@ -4811,7 +4754,7 @@
         var latestOrder = APP_STATE.payInOrders.find(function (item) {
           return item.orderNo === order.orderNo;
         });
-        if (!latestOrder && !cloudSyncReady) {
+        if (!latestOrder && !localSyncReady) {
           var latestState = loadPersistedState();
           latestOrder = latestState.payInOrders.find(function (item) {
             return item.orderNo === order.orderNo;
@@ -4903,7 +4846,7 @@
       if (timerPill) timerPill.style.background = '#ef4444';
       document.getElementById('cashierPage').classList.add('hidden');
       document.getElementById('appShell').classList.remove('hidden');
-      if (!cloudSyncReady) {
+      if (!localSyncReady) {
         var fresh = loadPersistedState();
         APP_STATE.merchants = fresh.merchants;
         APP_STATE.payInOrders = fresh.payInOrders;
@@ -4956,25 +4899,11 @@
       }
     }
 
-    var supabaseClient = null;
-    var cloudAuthUser = null;
-    var CLOUD_RECORDS_TABLE = 'tbpay_records';
-    var CLOUD_PROFILES_TABLE = 'tbpay_profiles';
+    var localAuthUser = null;
 
-    function isCloudConfigured() {
-      return typeof supabaseConfig.url === 'string' &&
-        /^https:\/\/[a-z0-9-]+\.supabase\.co$/.test(supabaseConfig.url) &&
-        typeof supabaseConfig.publishableKey === 'string' &&
-        supabaseConfig.publishableKey.indexOf('sb_publishable_') === 0;
-    }
-
-    function makeCloudSnapshot(collectionName, row) {
+    function makeLocalSnapshot(collectionName, row) {
       var id = row ? row.doc_id : '';
       var data = row ? row.data : null;
-      if (collectionName === 'users' && row) {
-        id = row.user_id;
-        data = { role: row.role, merchantId: row.merchant_id || '' };
-      }
       return {
         id: id,
         exists: !!row,
@@ -4982,66 +4911,100 @@
       };
     }
 
-    async function readCloudRows(collectionName, docId, filters) {
-      if (collectionName === 'users') {
-        var profiles = [];
-        var profileOffset = 0;
-        var profilePage;
-        do {
-          var profileQuery = supabaseClient.from(CLOUD_PROFILES_TABLE)
-            .select('user_id,role,merchant_id')
-            .range(profileOffset, profileOffset + 999);
-          if (docId) profileQuery = profileQuery.eq('user_id', docId);
-          (filters || []).forEach(function (filter) {
-            if (filter.field === 'merchantId') profileQuery = profileQuery.eq('merchant_id', filter.value);
-          });
-          var profileResult = await profileQuery;
-          if (profileResult.error) throw profileResult.error;
-          profilePage = profileResult.data || [];
-          profiles = profiles.concat(profilePage);
-          profileOffset += profilePage.length;
-        } while (profilePage.length === 1000 && !docId);
-        return profiles.map(function (row) {
-          return {
-            user_id: row.user_id,
-            role: row.role,
-            merchant_id: row.merchant_id,
-            doc_id: row.user_id,
-            data: { role: row.role, merchantId: row.merchant_id || '' }
-          };
+    async function readLocalRows(collectionName, docId, filters) {
+      var rows = localRecordsForCollection(collectionName).map(function (record) {
+        return { doc_id: String(record.id), data: record };
+      });
+      return rows.filter(function (row) {
+        if (docId && row.doc_id !== docId) return false;
+        return (filters || []).every(function (filter) {
+          return row.data[filter.field] === filter.value;
         });
-      }
-
-      var records = [];
-      var offset = 0;
-      var recordPage;
-      do {
-        var query = supabaseClient.from(CLOUD_RECORDS_TABLE)
-          .select('doc_id,data')
-          .eq('collection_name', collectionName)
-          .range(offset, offset + 999);
-        if (docId) query = query.eq('doc_id', docId);
-        (filters || []).forEach(function (filter) {
-          if (filter.field === 'merchantId') query = query.eq('merchant_id', filter.value);
-        });
-        var result = await query;
-        if (result.error) throw result.error;
-        recordPage = result.data || [];
-        records = records.concat(recordPage);
-        offset += recordPage.length;
-      } while (recordPage.length === 1000 && !docId);
-      return records;
+      });
     }
 
-    function makeCloudQuery(collectionName, docId, filters) {
+    function localRecordsForCollection(collectionName) {
+      if (collectionName === 'users') {
+        return readLocalAccounts().map(function (account) {
+          return { id: account.uid, role: account.role, merchantId: account.merchantId || '' };
+        });
+      }
+      var mapping = {
+        merchants: APP_STATE.merchants,
+        deposits: APP_STATE.payInOrders,
+        payouts: APP_STATE.payoutOrders,
+        activity_logs: APP_STATE.activityLog,
+        cash_flow: APP_STATE.cashFlow,
+        ledger_entries: APP_STATE.ledgerEntries
+      };
+      if (collectionName === 'admin_config') {
+        return APP_STATE.gatewayConfig ? [Object.assign({ id: 'gateway' }, APP_STATE.gatewayConfig)] : [];
+      }
+      return (mapping[collectionName] || []).map(function (record) {
+        return Object.assign({}, record, {
+          id: localRecordId(collectionName, record)
+        });
+      });
+    }
+
+    function localCollectionArray(collectionName) {
+      var mapping = {
+        merchants: APP_STATE.merchants,
+        deposits: APP_STATE.payInOrders,
+        payouts: APP_STATE.payoutOrders,
+        activity_logs: APP_STATE.activityLog,
+        cash_flow: APP_STATE.cashFlow,
+        ledger_entries: APP_STATE.ledgerEntries
+      };
+      return mapping[collectionName] || null;
+    }
+
+    function localRecordId(collectionName, record) {
+      if (collectionName === 'cash_flow') return String(record.id || ('cf_' + (record.txId || '')));
+      return String(record.id || record.orderNo || record.txId || '');
+    }
+
+    async function applyLocalWrites(writes) {
+      writes.forEach(function (write) {
+        if (write.collection === 'admin_config' && write.id === 'gateway') {
+          APP_STATE.gatewayConfig = Object.assign(
+            {},
+            write.merge ? APP_STATE.gatewayConfig : {},
+            write.data
+          );
+          return;
+        }
+        var records = localCollectionArray(write.collection);
+        if (!records) return;
+        var index = records.findIndex(function (record) {
+          return localRecordId(write.collection, record) === String(write.id);
+        });
+        if (write.delete) {
+          if (index !== -1) records.splice(index, 1);
+          return;
+        }
+        var next = Object.assign(
+          {},
+          write.merge && index !== -1 ? records[index] : {},
+          write.data,
+          { id: String(write.id) }
+        );
+        if (index === -1) records.push(next);
+        else records[index] = next;
+      });
+      refreshWalletMetrics();
+      savePersistedState();
+    }
+
+    function makeLocalQuery(collectionName, docId, filters) {
       var ref = {
         collectionName: collectionName,
         docId: docId,
         get: async function () {
-          var rows = await readCloudRows(collectionName, docId, filters);
-          if (docId) return makeCloudSnapshot(collectionName, rows[0] || null);
+          var rows = await readLocalRows(collectionName, docId, filters);
+          if (docId) return makeLocalSnapshot(collectionName, rows[0] || null);
           var docs = rows.map(function (row) {
-            var snapshot = makeCloudSnapshot(collectionName, row);
+            var snapshot = makeLocalSnapshot(collectionName, row);
             snapshot.data = function () {
               return Object.assign({ id: snapshot.id }, row.data || {});
             };
@@ -5051,7 +5014,7 @@
         },
         where: function (field, operator, value) {
           if (operator !== '==') throw new Error('Only equality filters are supported.');
-          return makeCloudQuery(collectionName, docId, (filters || []).concat([
+          return makeLocalQuery(collectionName, docId, (filters || []).concat([
             { field: field, value: value }
           ]));
         },
@@ -5083,7 +5046,7 @@
 
       if (docId) {
         ref.set = async function (data, options) {
-          await commitCloudRecords([{
+          await commitLocalRecords([{
             collection: collectionName,
             id: docId,
             data: data,
@@ -5091,7 +5054,7 @@
           }]);
         };
         ref.update = async function (data) {
-          await commitCloudRecords([{
+          await commitLocalRecords([{
             collection: collectionName,
             id: docId,
             data: data,
@@ -5099,47 +5062,31 @@
           }]);
         };
         ref.delete = async function () {
-          var result = await supabaseClient.from(CLOUD_RECORDS_TABLE)
-            .delete()
-            .eq('collection_name', collectionName)
-            .eq('doc_id', docId);
-          if (result.error) throw result.error;
+          await applyLocalWrites([{ collection: collectionName, id: docId, delete: true }]);
         };
       }
       return ref;
     }
 
-    async function commitCloudRecords(records) {
-      var result = await supabaseClient.rpc('tbpay_commit_records', {
-        p_writes: records.map(function (record) {
-          return {
-            collection: record.collection,
-            id: record.id,
-            data: record.data,
-            merge: !!record.merge,
-            has_expected: Object.prototype.hasOwnProperty.call(record, 'expected'),
-            expected_data: record.expected === undefined ? null : record.expected
-          };
-        })
-      });
-      if (result.error) throw result.error;
+    async function commitLocalRecords(records) {
+      await applyLocalWrites(records);
     }
 
-    function createSupabaseStore() {
+    function createLocalStore() {
       return {
         collection: function (collectionName) {
           return {
             doc: function (docId) {
-              return makeCloudQuery(collectionName, String(docId), []);
+              return makeLocalQuery(collectionName, String(docId), []);
             },
             get: function () {
-              return makeCloudQuery(collectionName, '', []).get();
+              return makeLocalQuery(collectionName, '', []).get();
             },
             where: function (field, operator, value) {
-              return makeCloudQuery(collectionName, '', []).where(field, operator, value);
+              return makeLocalQuery(collectionName, '', []).where(field, operator, value);
             },
             onSnapshot: function (callback, onError) {
-              return makeCloudQuery(collectionName, '', []).onSnapshot(callback, onError);
+              return makeLocalQuery(collectionName, '', []).onSnapshot(callback, onError);
             }
           };
         },
@@ -5166,16 +5113,7 @@
               records.push({ collection: ref.collectionName, id: ref.docId, delete: true });
             },
             commit: async function () {
-              var writes = records.filter(function (record) { return !record.delete; });
-              if (writes.length) await commitCloudRecords(writes);
-              for (var i = 0; i < records.length; i += 1) {
-                if (!records[i].delete) continue;
-                var result = await supabaseClient.from(CLOUD_RECORDS_TABLE)
-                  .delete()
-                  .eq('collection_name', records[i].collection)
-                  .eq('doc_id', records[i].id);
-                if (result.error) throw result.error;
-              }
+              await applyLocalWrites(records);
             }
           };
         },
@@ -5217,52 +5155,49 @@
             }
             return write;
           });
-          var recordWrites = checkedWrites.filter(function (write) { return !write.delete; });
-          if (recordWrites.length) await commitCloudRecords(recordWrites);
-          for (var i = 0; i < checkedWrites.length; i += 1) {
-            if (!checkedWrites[i].delete) continue;
-            var result = await supabaseClient.from(CLOUD_RECORDS_TABLE)
-              .delete()
-              .eq('collection_name', checkedWrites[i].collection)
-              .eq('doc_id', checkedWrites[i].id);
-            if (result.error) throw result.error;
-          }
+          await applyLocalWrites(checkedWrites);
           return value;
         }
       };
     }
 
-    function normalizeSupabaseUser(user) {
-      return user ? Object.assign({}, user, { uid: user.id }) : null;
-    }
-
-    function createSupabaseAuth() {
+    function createLocalAuth() {
       return {
-        get currentUser() { return cloudAuthUser; },
+        get currentUser() { return localAuthUser; },
         signInWithEmailAndPassword: async function (email, password) {
-          var result = await supabaseClient.auth.signInWithPassword({ email: email, password: password });
-          if (result.error) throw result.error;
-          cloudAuthUser = normalizeSupabaseUser(result.data.user);
-          return { user: cloudAuthUser };
+          var normalizedId = email.trim().toLowerCase();
+          var account = readLocalAccounts().find(function (entry) {
+            return entry.email.toLowerCase() === normalizedId ||
+              (entry.merchantId && entry.merchantId.toLowerCase() === normalizedId);
+          });
+          if (!account || (await hashLocalSecret(password, account.passwordSalt)) !== account.passwordHash) {
+            throw new Error('Invalid local account or password.');
+          }
+          localAuthUser = {
+            uid: account.uid,
+            email: account.email,
+            role: account.role,
+            merchantId: account.merchantId || ''
+          };
+          return { user: localAuthUser };
         },
         signOut: async function () {
-          var result = await supabaseClient.auth.signOut();
-          if (result.error) throw result.error;
-          cloudAuthUser = null;
-        },
-        setPersistence: function () { return Promise.resolve(); },
-        onAuthStateChanged: function (callback) {
-          var result = supabaseClient.auth.onAuthStateChange(function (_event, session) {
-            cloudAuthUser = normalizeSupabaseUser(session && session.user);
-            setTimeout(function () { callback(cloudAuthUser); }, 0);
-          });
-          return function () { result.data.subscription.unsubscribe(); };
+          localAuthUser = null;
         },
         reauthenticate: async function (email, password) {
-          var result = await supabaseClient.auth.signInWithPassword({ email: email, password: password });
-          if (result.error) throw result.error;
-          cloudAuthUser = normalizeSupabaseUser(result.data.user);
-          return cloudAuthUser;
+          await this.signInWithEmailAndPassword(email, password);
+          return localAuthUser;
+        },
+        updatePassword: async function (newPassword) {
+          var accounts = readLocalAccounts();
+          var index = accounts.findIndex(function (account) {
+            return account.uid === localAuthUser.uid;
+          });
+          if (index === -1) throw new Error('Local account was not found.');
+          var credential = await makeLocalSecret(newPassword);
+          accounts[index].passwordSalt = credential.salt;
+          accounts[index].passwordHash = credential.hash;
+          writeLocalAccounts(accounts);
         }
       };
     }
@@ -5282,227 +5217,26 @@
       return safe;
     }
 
-    function stopCloudListeners() {
-      cloudListeners.forEach(function (unsubscribe) {
-        if (typeof unsubscribe === 'function') unsubscribe();
-      });
-      cloudListeners = [];
+    function localProfileIsAdmin() {
+      return !!localProfile && localProfile.role === 'admin';
     }
 
-    function cloudProfileIsAdmin() {
-      return !!cloudProfile && cloudProfile.role === 'admin';
-    }
-
-    function cloudQuery(collectionName) {
-      var collection = cloudStore.collection(collectionName);
-      return cloudProfileIsAdmin()
+    function localQuery(collectionName) {
+      var collection = localStore.collection(collectionName);
+      return localProfileIsAdmin()
         ? collection
-        : collection.where('merchantId', '==', cloudProfile.merchantId);
+        : collection.where('merchantId', '==', localProfile.merchantId);
     }
 
-    function cacheCloudDocument(collectionName, id, data) {
-      cloudWriteCache[collectionName + '/' + id] = JSON.stringify(data);
+    async function loadLocalState(profile) {
+      localSyncReady = true;
+      localStoreReady = true;
     }
 
-    function applyCloudCollection(collectionName, snapshot) {
-      var records = snapshot.docs.map(function (doc) {
-        var data = doc.data() || {};
-        data.id = doc.id;
-        cacheCloudDocument(collectionName, doc.id, doc.data() || {});
-        return data;
-      });
-
-      if (collectionName === 'merchants') {
-        APP_STATE.merchants = records.map(sanitizeMerchantRecord);
-        APP_STATE.savedAccounts = [];
-        APP_STATE.merchants.forEach(function (merchant) {
-          (merchant.savedBankAccounts || []).forEach(function (account) {
-            APP_STATE.savedAccounts.push(Object.assign({ merchantId: merchant.id }, account));
-          });
-        });
-      } else if (collectionName === 'deposits') {
-        APP_STATE.payInOrders = records;
-      } else if (collectionName === 'payouts') {
-        APP_STATE.payoutOrders = records;
-      } else if (collectionName === 'activity_logs') {
-        APP_STATE.activityLog = records;
-      } else if (collectionName === 'cash_flow') {
-        APP_STATE.cashFlow = records;
-      } else if (collectionName === 'ledger_entries') {
-        APP_STATE.ledgerEntries = records;
-      }
-
-      refreshWalletMetrics();
-      if (!document.getElementById('appShell').classList.contains('hidden')) {
-        renderShell();
-      }
-    }
-
-    async function loadCloudState(profile) {
-      stopCloudListeners();
-      cloudWriteCache = {};
-      var isAdmin = profile.role === 'admin';
-      var legacyState = {
-        merchants: APP_STATE.merchants.map(sanitizeMerchantRecord),
-        payInOrders: APP_STATE.payInOrders.slice(),
-        payoutOrders: APP_STATE.payoutOrders.slice(),
-        cashFlow: APP_STATE.cashFlow.slice(),
-        ledgerEntries: APP_STATE.ledgerEntries.slice(),
-        activityLog: APP_STATE.activityLog.slice(),
-        savedAccounts: APP_STATE.savedAccounts.slice()
-      };
-      var merchantRef = isAdmin ? null : cloudStore.collection('merchants').doc(profile.merchantId);
-      var merchantQuery = isAdmin
-        ? cloudStore.collection('merchants').get()
-        : merchantRef.get();
-      var dataQueries = [
-        merchantQuery,
-        cloudQuery('deposits').get(),
-        cloudQuery('payouts').get(),
-        cloudQuery('activity_logs').get(),
-        cloudQuery('cash_flow').get(),
-        cloudQuery('ledger_entries').get()
-      ];
-      var dataQueryNames = [
-        'merchants',
-        'deposits',
-        'payouts',
-        'activity_logs',
-        'cash_flow',
-        'ledger_entries'
-      ];
-      var results = await Promise.all(dataQueries.map(function (query, index) {
-        return query.catch(function (error) {
-          throw new Error('Supabase denied ' + dataQueryNames[index] + ': ' + (error.code || error.message || 'permission denied'));
-        });
-      }));
-      var remoteRecordCount = results.reduce(function (count, result) {
-        return count + (result.docs ? result.docs.length : (result.exists ? 1 : 0));
-      }, 0);
-      if (isAdmin) {
-      }
-      var hasLegacyData = legacyState.merchants.length || legacyState.payInOrders.length ||
-        legacyState.payoutOrders.length || legacyState.activityLog.length;
-      var importLegacyData = isAdmin && remoteRecordCount === 0 && hasLegacyData &&
-        window.confirm('Supabase is empty. Import this browser’s existing data? Passwords and API keys will be excluded.');
-
-      if (isAdmin) {
-        APP_STATE.merchants = results[0].docs.map(function (doc) {
-          var data = doc.data() || {};
-          data.id = doc.id;
-          cacheCloudDocument('merchants', doc.id, doc.data() || {});
-          return sanitizeMerchantRecord(data);
-        });
-      } else {
-        if (!results[0].exists) {
-          throw new Error('Your merchant record has not been provisioned.');
-        }
-        var merchantData = results[0].data() || {};
-        merchantData.id = results[0].id;
-        cacheCloudDocument('merchants', results[0].id, results[0].data() || {});
-        APP_STATE.merchants = [sanitizeMerchantRecord(merchantData)];
-      }
-      APP_STATE.savedAccounts = [];
-      APP_STATE.merchants.forEach(function (merchant) {
-        (merchant.savedBankAccounts || []).forEach(function (account) {
-          APP_STATE.savedAccounts.push(Object.assign({ merchantId: merchant.id }, account));
-        });
-      });
-      ['deposits', 'payouts', 'activity_logs', 'cash_flow', 'ledger_entries'].forEach(function (name, index) {
-        var collectionSnapshot = results[index + 1];
-        collectionSnapshot.docs.forEach(function (doc) {
-          cacheCloudDocument(name, doc.id, doc.data() || {});
-        });
-        var records = collectionSnapshot.docs.map(function (doc) {
-          var data = doc.data() || {};
-          data.id = doc.id;
-          return data;
-        });
-        if (name === 'deposits') APP_STATE.payInOrders = records;
-        if (name === 'payouts') APP_STATE.payoutOrders = records;
-        if (name === 'activity_logs') APP_STATE.activityLog = records;
-        if (name === 'cash_flow') APP_STATE.cashFlow = records;
-        if (name === 'ledger_entries') APP_STATE.ledgerEntries = records;
-      });
-      if (importLegacyData) {
-        APP_STATE.merchants = legacyState.merchants;
-        APP_STATE.payInOrders = legacyState.payInOrders;
-        APP_STATE.payoutOrders = legacyState.payoutOrders;
-        APP_STATE.cashFlow = legacyState.cashFlow;
-        APP_STATE.ledgerEntries = legacyState.ledgerEntries;
-        APP_STATE.activityLog = legacyState.activityLog;
-        APP_STATE.savedAccounts = legacyState.savedAccounts;
-      }
-
-      if (isAdmin) {
-        var gatewaySnapshot = await cloudStore.collection('admin_config').doc('gateway').get();
-        var gatewayData = gatewaySnapshot.exists ? gatewaySnapshot.data() : {};
-        APP_STATE.gatewayConfig = {
-          merchantId: gatewayData.merchantId || '',
-          displayName: gatewayData.displayName || '',
-          endpoint: gatewayData.endpoint || ''
-        };
-        if (gatewaySnapshot.exists) cacheCloudDocument('admin_config', 'gateway', APP_STATE.gatewayConfig);
-      }
-      refreshWalletMetrics();
-      cloudSyncReady = true;
-      cloudStoreReady = true;
-
-      if (isAdmin) {
-        cloudListeners.push(cloudStore.collection('merchants').onSnapshot(
-          function (snapshot) { applyCloudCollection('merchants', snapshot); },
-          onCloudListenerError
-        ));
-      } else {
-        cloudListeners.push(merchantRef.onSnapshot(function (snapshot) {
-          if (!snapshot.exists) {
-            showToast('Your merchant record was removed. Contact the administrator.', true);
-            return;
-          }
-          var data = snapshot.data() || {};
-          data.id = snapshot.id;
-          cacheCloudDocument('merchants', snapshot.id, snapshot.data() || {});
-          APP_STATE.merchants = [sanitizeMerchantRecord(data)];
-          APP_STATE.savedAccounts = (data.savedBankAccounts || []).map(function (account) {
-            return Object.assign({ merchantId: data.id }, account);
-          });
-          refreshWalletMetrics();
-          if (!document.getElementById('appShell').classList.contains('hidden')) renderShell();
-        }, onCloudListenerError));
-      }
-      ['deposits', 'payouts', 'activity_logs', 'cash_flow', 'ledger_entries'].forEach(function (name) {
-        cloudListeners.push(cloudQuery(name).onSnapshot(
-          function (snapshot) { applyCloudCollection(name, snapshot); },
-          onCloudListenerError
-        ));
-      });
-      if (isAdmin) {
-        cloudListeners.push(cloudStore.collection('admin_config').doc('gateway').onSnapshot(
-          function (snapshot) {
-            var gatewayData = snapshot.exists ? snapshot.data() : {};
-            APP_STATE.gatewayConfig = {
-              merchantId: gatewayData.merchantId || '',
-              displayName: gatewayData.displayName || '',
-              endpoint: gatewayData.endpoint || ''
-            };
-            if (snapshot.exists) cacheCloudDocument('admin_config', 'gateway', APP_STATE.gatewayConfig);
-            if (!document.getElementById('appShell').classList.contains('hidden')) renderShell();
-          },
-          onCloudListenerError
-        ));
-      }
-      savePersistedState();
-    }
-
-    function onCloudListenerError(error) {
-      console.error('Supabase realtime listener failed.', error);
-      showToast('Realtime sync stopped. Check Supabase row-level security and your network.', true);
-    }
-
-    function cloudDocumentsForState(snapshot) {
+    function localDocumentsForState(snapshot) {
       var documents = [];
-      var isAdmin = cloudProfileIsAdmin();
-      var merchantId = cloudProfile && cloudProfile.merchantId;
+      var isAdmin = localProfileIsAdmin();
+      var merchantId = localProfile && localProfile.merchantId;
       var add = function (collection, id, data) {
         if (!id || !data) return;
         documents.push({ collection: collection, id: String(id), data: data });
@@ -5549,21 +5283,21 @@
       });
       (snapshot.activityLog || []).forEach(function (entry) {
         if (isAdmin || entry.merchantId === merchantId) {
-          var log = Object.assign({}, entry, { actorUid: cloudAuth.currentUser.uid });
+          var log = Object.assign({}, entry, { actorUid: localAuth.currentUser.uid });
           delete log.id;
           add('activity_logs', entry.id, log);
         }
       });
       (snapshot.cashFlow || []).forEach(function (entry) {
         if (isAdmin || entry.merchantId === merchantId) {
-          var cashFlow = Object.assign({}, entry, { actorUid: cloudAuth.currentUser.uid });
+          var cashFlow = Object.assign({}, entry, { actorUid: localAuth.currentUser.uid });
           var id = 'cf_' + encodeURIComponent([entry.txId, entry.type, entry.time].join('_')).replace(/%/g, '_');
           add('cash_flow', id, cashFlow);
         }
       });
       (snapshot.ledgerEntries || []).forEach(function (entry) {
         if (isAdmin || entry.merchantId === merchantId) {
-          var ledger = Object.assign({}, entry, { actorUid: cloudAuth.currentUser.uid });
+          var ledger = Object.assign({}, entry, { actorUid: localAuth.currentUser.uid });
           delete ledger.id;
           add('ledger_entries', entry.id, ledger);
         }
@@ -5578,140 +5312,15 @@
       return documents;
     }
 
-    function queueCloudSave(snapshot) {
-      if (!cloudSyncReady || !cloudStore || !cloudProfile || !cloudAuth.currentUser) return;
-      cloudSaveQueue = cloudSaveQueue.then(async function () {
-        var documents = cloudDocumentsForState(snapshot);
-        for (var start = 0; start < documents.length; start += 400) {
-          var batch = cloudStore.batch();
-          var changed = [];
-          documents.slice(start, start + 400).forEach(function (documentData) {
-            var key = documentData.collection + '/' + documentData.id;
-            var serialized = JSON.stringify(documentData.data);
-            var cached = cloudWriteCache[key];
-            if (cached === serialized) return;
-            if (cached && documentData.collection === 'activity_logs') return;
-            if (cached && !cloudProfileIsAdmin() &&
-                ['payouts', 'cash_flow', 'ledger_entries'].indexOf(documentData.collection) !== -1) return;
-            if (cached && !cloudProfileIsAdmin() && documentData.collection === 'deposits') {
-              var previous = JSON.parse(cached);
-              var changedKeys = Object.keys(documentData.data).filter(function (field) {
-                return JSON.stringify(previous[field]) !== JSON.stringify(documentData.data[field]);
-              });
-              if (changedKeys.some(function (field) {
-                return ['utr', 'utrSubmitted'].indexOf(field) === -1;
-              }) || documentData.data.status !== 'Pending') return;
-            }
-            batch.set(
-              cloudStore.collection(documentData.collection).doc(documentData.id),
-              documentData.data,
-              { merge: true }
-            );
-            changed.push({ key: key, serialized: serialized });
-          });
-          if (!changed.length) continue;
-          await batch.commit();
-          changed.forEach(function (documentData) {
-            cloudWriteCache[documentData.key] = documentData.serialized;
-          });
-        }
-      }).catch(function (error) {
-        console.error('Unable to sync TB PAY data to Supabase.', error);
-        showToast('Supabase sync failed. Check your Supabase setup and row-level security policies.', true);
-      });
+    function initializeLocalModeOnPageLoad() {
+      initializeLocalMode();
     }
 
-    async function restoreCloudSession(currentUser) {
-      if (!currentUser || cloudProfile || cloudLoginInProgress || cloudSessionRestoreInProgress) return;
-      cloudSessionRestoreInProgress = true;
-      try {
-        var profileSnapshot = await cloudStore.collection('users').doc(currentUser.uid).get();
-        if (!profileSnapshot.exists) throw new Error('Your Supabase user profile has not been provisioned.');
-        var profile = profileSnapshot.data() || {};
-        if (profile.role !== 'admin' && profile.role !== 'merchant') throw new Error('Invalid Supabase user role.');
-        if (profile.role === 'merchant' && !profile.merchantId) throw new Error('Merchant profile is missing merchantId.');
-        var assurance = await supabaseClient.auth.mfa.getAuthenticatorAssuranceLevel();
-        if (assurance.error) throw assurance.error;
-        if (!assurance.data || assurance.data.currentLevel !== 'aal2') {
-          cloudLoginInProgress = true;
-          await beginAuthenticatorLogin(currentUser, profile);
-          return;
-        }
-        cloudProfile = {
-          uid: currentUser.id,
-          email: currentUser.email || '',
-          role: profile.role,
-          merchantId: profile.merchantId || ''
-        };
-        await loadCloudState(cloudProfile);
-        APP_STATE.adminCreds.id = cloudProfile.email;
-        completeAuthenticatedLogin(
-          profile.role,
-          profile.role === 'admin' ? currentUser.email : profile.merchantId
-        );
-      } catch (error) {
-        console.error('Unable to restore the Supabase session.', error);
-        var restoreErrorCode = error && error.code ? ' (' + error.code + ')' : '';
-        var restoreErrorDetail = error && error.message && error.message.indexOf('Supabase denied ') === 0
-          ? ' ' + error.message
-          : '';
-        showToast('Could not restore your Supabase session. Sign in again.' + restoreErrorCode + restoreErrorDetail, true);
-        cloudProfile = null;
-        stopCloudListeners();
-        cloudSyncReady = false;
-        cloudStoreReady = false;
-        await cloudAuth.signOut();
-      } finally {
-        cloudSessionRestoreInProgress = false;
-      }
-    }
-
-    async function initializeCloudSync() {
-      if (!isCloudConfigured()) {
-        showAppLogin();
-        return;
-      }
-      if (!window.supabase || !window.supabase.createClient) {
-        cloudInitAttempts += 1;
-        if (cloudInitAttempts <= 20) {
-          setTimeout(initializeCloudSync, 300);
-        } else {
-          console.error('Supabase SDK failed to load.');
-          showToast('Supabase could not load. Check the network and reload.', true);
-        }
-        return;
-      }
-      if (!cloudAuth) {
-        supabaseClient = window.supabase.createClient(supabaseConfig.url, supabaseConfig.publishableKey, {
-          auth: {
-            persistSession: true,
-            autoRefreshToken: true,
-            detectSessionInUrl: false
-          }
-        });
-        cloudAuth = createSupabaseAuth();
-        cloudStore = createSupabaseStore();
-        cloudPersistenceReady = Promise.resolve();
-      }
-      if (!cloudAuthObserverRegistered) {
-        cloudAuthObserverRegistered = true;
-        cloudAuth.onAuthStateChanged(function (user) {
-          if (user) restoreCloudSession(user);
-        });
-      }
-      var sessionResult = await supabaseClient.auth.getSession();
-      if (sessionResult.error) throw sessionResult.error;
-      cloudAuthUser = normalizeSupabaseUser(sessionResult.data.session && sessionResult.data.session.user);
-      if (cloudAuth.currentUser) await restoreCloudSession(cloudAuth.currentUser);
-    }
-
-    async function signOutCloudAccount() {
-      stopCloudListeners();
-      await cloudSaveQueue;
-      cloudSyncReady = false;
-      cloudStoreReady = false;
-      cloudProfile = null;
-      if (cloudAuth) await cloudAuth.signOut();
+    async function signOutLocalAccount() {
+      localSyncReady = false;
+      localStoreReady = false;
+      localProfile = null;
+      if (localAuth) await localAuth.signOut();
     }
 
     function launchUpiIntent(appKey) {
@@ -5817,7 +5426,7 @@
           '<td><span class="badge ' + (merchant.status === 'Active' ? 'badge-success' : 'badge-failed') + '">' + escapeHtml(merchant.status || 'Active') + '</span></td></tr>';
       }).join('');
       return '<div class="card"><div class="card-header">7. Register New Merchant</div><div class="card-body">' +
-        '<p style="font-size:13px;color:#92400e;line-height:1.55;">Enter the contact email and optional business name. The secure server creates a unique 8-digit Merchant ID, a one-time 10-character login password, and a 6-digit payment PIN. The merchant enrolls Google Authenticator on first sign-in. Credentials are shown only once.</p>' +
+        '<p style="font-size:13px;color:#92400e;line-height:1.55;">Local-only demo: enter the contact email and optional business name. A unique 8-digit Merchant ID, one-time 10-character login password, and 6-digit payment PIN are saved only in this browser. There is no server-backed MFA or secure multi-device account.</p>' +
         '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;">' +
           '<label>Business name (optional)<input id="regMerchantName" class="form-field" value="' + escapeHtml(draft.name) + '" /></label>' +
           '<label>Merchant ID<input id="regMerchantId" class="form-field tabular-nums" value="' + escapeHtml(draft.id) + '" readonly /></label>' +
@@ -5843,7 +5452,7 @@
       var email = emailInput ? emailInput.value.trim() : '';
       var payInFee = Number(document.getElementById('regInFee').value);
       var payoutFee = Number(document.getElementById('regOutFee').value);
-      if (!cloudProfileIsAdmin() || !cloudAuth || !cloudAuth.currentUser) {
+      if (!localProfileIsAdmin() || !localAuth || !localAuth.currentUser) {
         showToast('Sign in as an administrator to register merchants.', true);
         return;
       }
@@ -5863,32 +5472,55 @@
       var button = document.querySelector('#viewport button[onclick="registerNewMerchantAccount()"]');
       if (button) button.disabled = true;
       try {
-        var sessionResult = await supabaseClient.auth.getSession();
-        if (sessionResult.error) throw sessionResult.error;
-        var session = sessionResult.data.session;
-        if (!session || !session.access_token) throw new Error('Your administrator session expired. Sign in again.');
-
-        var response = await fetch(supabaseConfig.url + '/functions/v1/create-merchant', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'Authorization': 'Bearer ' + session.access_token,
-            'apikey': supabaseConfig.publishableKey
-          },
-          body: JSON.stringify({
-            merchantId: merchantId,
-            name: name,
-            email: email,
-            payInFee: payInFee,
-            payoutFee: payoutFee
-          })
+        if (readLocalAccounts().some(function (account) {
+          return account.merchantId === merchantId || account.email.toLowerCase() === email.toLowerCase();
+        })) {
+          throw new Error('This Merchant ID or email is already registered in this browser.');
+        }
+        var loginPassword = generateLocalRandomString(
+          10,
+          'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%_-'
+        );
+        var paymentPassword = generateLocalRandomString(6, '0123456789');
+        var passwordCredential = await makeLocalSecret(loginPassword);
+        var paymentCredential = await makeLocalSecret(paymentPassword);
+        var accounts = readLocalAccounts();
+        accounts.push({
+          uid: 'local-merchant-' + merchantId,
+          email: email.toLowerCase(),
+          merchantId: merchantId,
+          role: 'merchant',
+          passwordSalt: passwordCredential.salt,
+          passwordHash: passwordCredential.hash,
+          paymentPinSalt: paymentCredential.salt,
+          paymentPinHash: paymentCredential.hash
         });
-        var result = await response.json();
-        if (!response.ok) throw new Error(result.error || 'Merchant account creation failed.');
-        APP_STATE.merchants.unshift(result.merchant);
-        pendingMerchantCredentials = result;
+        writeLocalAccounts(accounts);
+        var merchant = {
+          id: merchantId,
+          name: name || ('MERCHANT ' + merchantId),
+          email: email.toLowerCase(),
+          createdAt: new Date().toISOString(),
+          phone: '',
+          balance: 0,
+          availableBalance: 0,
+          inProcessBalance: 0,
+          savedBankAccounts: [],
+          status: 'Active',
+          payInFee: payInFee,
+          payoutFee: payoutFee,
+          extraPayoutFee: 10
+        };
+        APP_STATE.merchants.unshift(merchant);
+        pendingMerchantCredentials = {
+          merchant: merchant,
+          loginId: merchantId,
+          loginEmail: email.toLowerCase(),
+          loginPassword: loginPassword,
+          paymentPassword: paymentPassword
+        };
       } catch (error) {
-        console.error('Unable to register merchant account.', error);
+        console.error('Unable to register local demo merchant.', error);
         showToast(error.message || 'Merchant account could not be created.', true);
         return;
       } finally {
@@ -5899,13 +5531,13 @@
       try {
         savePersistedState();
       } catch (error) {
-        console.error('Merchant was created but local state could not be saved.', error);
-        showToast('Merchant was created, but this browser could not save its local cache.', true);
+        console.error('Local merchant was created but the browser could not save app state.', error);
+        showToast('Merchant was created, but this browser could not save its local data.', true);
       }
       ensureRegDraft(true);
       renderViewportContent();
       showMerchantCredentialsModal();
-      showToast('Merchant account created. Save or share the credentials now; they will not be shown again.');
+      showToast('Local demo merchant created. Save or share the credentials now; they will not be shown again.');
     }
 
     function showMerchantCredentialsModal() {
@@ -5914,12 +5546,12 @@
       document.getElementById('modalContent').innerHTML =
         '<div class="card-header"><span>Merchant Login Details</span><span style="cursor:pointer;font-size:18px;" onclick="closeModal()">×</span></div>' +
         '<div class="card-body">' +
-          '<p style="font-size:13px;color:#92400e;line-height:1.5;">These credentials are shown once. Only send them to the intended merchant. The Authenticator QR and setup key are created for the merchant on first sign-in and are never shared from this admin screen.</p>' +
+          '<p style="font-size:13px;color:#92400e;line-height:1.5;">These local demo credentials are shown once. They are stored only in this browser and are not protected by a server.</p>' +
           '<div class="kv-row"><span class="kv-label">Contact email</span><span>' + escapeHtml(credentials.merchant.email) + '</span></div>' +
           '<div class="kv-row"><span class="kv-label">Merchant ID</span><span class="mono">' + escapeHtml(credentials.loginId) + '</span></div>' +
           '<div class="kv-row"><span class="kv-label">Login password</span><span class="mono">' + escapeHtml(credentials.loginPassword) + '</span></div>' +
           '<div class="kv-row"><span class="kv-label">Payment password</span><span class="mono">' + escapeHtml(credentials.paymentPassword) + '</span></div>' +
-          '<p style="font-size:12px;color:#606266;">The merchant scans their Google Authenticator QR on first sign-in. Credentials are handed to the app you select below.</p>' +
+          '<p style="font-size:12px;color:#606266;">Credentials are handed to the app you select below. Do not use this browser-only demo for real funds or sensitive customer information.</p>' +
           '<p style="font-size:13px;font-weight:700;color:#1f2937;">Send Details to Merchant</p>' +
           '<div style="display:flex;gap:8px;flex-wrap:wrap;">' +
             '<button type="button" class="btn btn-blue" onclick="shareMerchantCredentials(\'native\')">Send Details to Merchant</button>' +
@@ -5944,9 +5576,9 @@
         'Contact email: ' + credentials.merchant.email,
         'Merchant ID: ' + credentials.loginId,
         'Login password (change after sign-in): ' + credentials.loginPassword,
-        'Payment password: ' + credentials.paymentPassword,
+        'Payment PIN: ' + credentials.paymentPassword,
         'Sign in: https://tb-pay.github.io/TB-PAY/',
-        'On first sign-in, scan the Google Authenticator QR and verify the code.'
+        'This is a local-only demo account. It works only in the browser where it was created.'
       ].join('\n');
       try {
         if (channel === 'native' && navigator.share) {
@@ -5993,13 +5625,13 @@
       }
     }
 
-    function createCloudActivity(action, merchantId, beforeBalance, afterBalance, details) {
+    function createLocalActivity(action, merchantId, beforeBalance, afterBalance, details) {
       return {
         id: 'ACT-' + Date.now() + '-' + Math.random().toString(36).slice(2, 10),
         action: action,
-        actor: cloudProfileIsAdmin() ? 'Admin' : 'Merchant',
-        actorId: cloudAuth.currentUser.uid,
-        actorUid: cloudAuth.currentUser.uid,
+        actor: localProfileIsAdmin() ? 'Admin' : 'Merchant',
+        actorId: localAuth.currentUser.uid,
+        actorUid: localAuth.currentUser.uid,
         merchantId: merchantId || '',
         beforeBalance: Number(beforeBalance || 0),
         afterBalance: Number(afterBalance || 0),
@@ -6009,20 +5641,19 @@
     }
 
     async function adminHandlePayin(orderNo, isApprove) {
-      if (!cloudStoreReady || !cloudProfileIsAdmin()) {
+      if (!localStoreReady || !localProfileIsAdmin()) {
         showToast('Only an authenticated administrator can process deposits.', true);
         return;
       }
-      var orderRef = cloudStore.collection('deposits').doc(orderNo);
+      var orderRef = localStore.collection('deposits').doc(orderNo);
       try {
-        await cloudSaveQueue;
-        await cloudStore.runTransaction(async function (transaction) {
+        await localStore.runTransaction(async function (transaction) {
           var orderSnapshot = await transaction.get(orderRef);
           if (!orderSnapshot.exists || orderSnapshot.data().status !== 'Pending') {
             throw new Error('This deposit is no longer pending.');
           }
           var order = orderSnapshot.data();
-          var merchantRef = cloudStore.collection('merchants').doc(order.merchantId);
+          var merchantRef = localStore.collection('merchants').doc(order.merchantId);
           var merchantSnapshot = await transaction.get(merchantRef);
           if (!merchantSnapshot.exists) throw new Error('The merchant record no longer exists.');
           var merchant = merchantSnapshot.data();
@@ -6040,14 +5671,14 @@
             transaction.update(merchantRef, { balance: afterBalance });
           }
           transaction.update(orderRef, orderUpdate);
-          var activity = createCloudActivity(
+          var activity = createLocalActivity(
             isApprove ? 'Admin Approved' : 'Admin Rejected',
             order.merchantId,
             beforeBalance,
             afterBalance,
             { orderNo: orderNo, amount: order.amount, utr: orderUpdate.utr || order.utr || '' }
           );
-          transaction.set(cloudStore.collection('activity_logs').doc(activity.id), activity);
+          transaction.set(localStore.collection('activity_logs').doc(activity.id), activity);
           if (isApprove) {
             var cashFlow = {
               merchantId: order.merchantId,
@@ -6061,15 +5692,15 @@
               after: afterBalance,
               note: 'Approved by Admin',
               time: nowFormatted(),
-              actorUid: cloudAuth.currentUser.uid
+              actorUid: localAuth.currentUser.uid
             };
-            transaction.set(cloudStore.collection('cash_flow').doc('cf_' + orderNo), cashFlow);
+            transaction.set(localStore.collection('cash_flow').doc('cf_' + orderNo), cashFlow);
             var ledger = createLedgerMovement(order.merchantId, orderNo, 'Pay-in Credit', beforeBalance, afterBalance, 'payin_clearing');
             if (ledger) {
-              ledger.actorUid = cloudAuth.currentUser.uid;
+              ledger.actorUid = localAuth.currentUser.uid;
               var ledgerId = ledger.id;
               delete ledger.id;
-              transaction.set(cloudStore.collection('ledger_entries').doc(ledgerId), ledger);
+              transaction.set(localStore.collection('ledger_entries').doc(ledgerId), ledger);
             }
           }
         });
@@ -6081,20 +5712,19 @@
     }
 
     async function adminHandleWithdrawal(orderNo, isApprove) {
-      if (!cloudStoreReady || !cloudProfileIsAdmin()) {
+      if (!localStoreReady || !localProfileIsAdmin()) {
         showToast('Only an authenticated administrator can process withdrawals.', true);
         return;
       }
-      var orderRef = cloudStore.collection('payouts').doc(orderNo);
+      var orderRef = localStore.collection('payouts').doc(orderNo);
       try {
-        await cloudSaveQueue;
-        await cloudStore.runTransaction(async function (transaction) {
+        await localStore.runTransaction(async function (transaction) {
           var orderSnapshot = await transaction.get(orderRef);
           if (!orderSnapshot.exists || orderSnapshot.data().status !== 'Pending') {
             throw new Error('This withdrawal is no longer pending.');
           }
           var order = orderSnapshot.data();
-          var merchantRef = cloudStore.collection('merchants').doc(order.merchantId);
+          var merchantRef = localStore.collection('merchants').doc(order.merchantId);
           var merchantSnapshot = await transaction.get(merchantRef);
           if (!merchantSnapshot.exists) throw new Error('The merchant record no longer exists.');
           var merchant = merchantSnapshot.data();
@@ -6111,16 +5741,16 @@
             ? { status: 'Success', approvedAt: new Date().toISOString(), utr: utr }
             : { status: 'Rejected', rejectedAt: new Date().toISOString() });
           if (isApprove) transaction.update(merchantRef, { balance: afterBalance });
-          var activity = createCloudActivity(
+          var activity = createLocalActivity(
             isApprove ? 'Withdrawal Approved' : 'Withdrawal Rejected',
             order.merchantId,
             beforeBalance,
             afterBalance,
             { orderNo: orderNo, amount: order.amount, fee: order.fee, utr: isApprove ? utr : '' }
           );
-          transaction.set(cloudStore.collection('activity_logs').doc(activity.id), activity);
+          transaction.set(localStore.collection('activity_logs').doc(activity.id), activity);
           if (isApprove) {
-            transaction.set(cloudStore.collection('cash_flow').doc('cf_' + orderNo), {
+            transaction.set(localStore.collection('cash_flow').doc('cf_' + orderNo), {
               merchantId: order.merchantId,
               type: order.payoutType === 'USDT' ? 'USDT Withdrawal' : 'Payment',
               dir: 'Debit',
@@ -6132,14 +5762,14 @@
               after: afterBalance,
               note: 'Approved by Admin (UTR: ' + utr + ')',
               time: nowFormatted(),
-              actorUid: cloudAuth.currentUser.uid
+              actorUid: localAuth.currentUser.uid
             });
             var ledger = createLedgerMovement(order.merchantId, orderNo, 'Withdrawal', beforeBalance, afterBalance, 'payout_clearing');
             if (ledger) {
-              ledger.actorUid = cloudAuth.currentUser.uid;
+              ledger.actorUid = localAuth.currentUser.uid;
               var ledgerId = ledger.id;
               delete ledger.id;
-              transaction.set(cloudStore.collection('ledger_entries').doc(ledgerId), ledger);
+              transaction.set(localStore.collection('ledger_entries').doc(ledgerId), ledger);
             }
           }
         });
@@ -6152,7 +5782,7 @@
 
     // Real-time background sync + 10-min expiry watcher
     setInterval(function () {
-      if (!cloudSyncReady) syncLiveStateFromStorage(null);
+      if (!localSyncReady) syncLiveStateFromStorage(null);
 
       var changed = false;
       var now = Date.now();
@@ -6173,7 +5803,7 @@
 
     // Initial background render
     renderAllBackgrounds();
-    initializeCloudSync();
+    initializeLocalModeOnPageLoad();
   </script>
 </body>
 </html><script async src="/.netlify/scripts/ar" data-netlify-deploy-id="6b1e17bf6bb504baea40e43c" data-netlify-site-id="f5f00931-7df5-47bd-8e1c-d65d3b532d00" data-agent-runner-id="6b1e174ace2b29f03f6fad8b"></script>
