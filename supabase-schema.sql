@@ -1,0 +1,260 @@
+create table if not exists public.tbpay_profiles (
+  user_id uuid primary key references auth.users (id) on delete cascade,
+  role text not null check (role in ('admin', 'merchant')),
+  merchant_id text,
+  created_at timestamptz not null default now(),
+  constraint tbpay_profiles_role_merchant_id_check check (
+    (role = 'admin' and merchant_id is null) or
+    (role = 'merchant' and merchant_id is not null and length(trim(merchant_id)) > 0)
+  ),
+  constraint tbpay_profiles_merchant_id_unique unique (merchant_id)
+);
+
+create table if not exists public.tbpay_records (
+  collection_name text not null,
+  doc_id text not null,
+  merchant_id text,
+  data jsonb not null check (jsonb_typeof(data) = 'object'),
+  updated_at timestamptz not null default now(),
+  primary key (collection_name, doc_id)
+);
+
+create index if not exists tbpay_records_merchant_collection_idx
+  on public.tbpay_records (merchant_id, collection_name);
+
+alter table public.tbpay_profiles enable row level security;
+alter table public.tbpay_records enable row level security;
+
+create or replace function public.tbpay_is_admin()
+returns boolean
+language sql
+stable
+security definer
+set search_path = pg_catalog, public
+as $$
+  select exists (
+    select 1
+    from public.tbpay_profiles
+    where user_id = auth.uid()
+      and role = 'admin'
+  );
+$$;
+
+create or replace function public.tbpay_current_merchant_id()
+returns text
+language sql
+stable
+security definer
+set search_path = pg_catalog, public
+as $$
+  select merchant_id
+  from public.tbpay_profiles
+  where user_id = auth.uid()
+    and role = 'merchant'
+  limit 1;
+$$;
+
+revoke all on function public.tbpay_is_admin() from public, anon;
+revoke all on function public.tbpay_current_merchant_id() from public, anon;
+grant execute on function public.tbpay_is_admin() to authenticated;
+grant execute on function public.tbpay_current_merchant_id() to authenticated;
+
+drop policy if exists tbpay_profiles_select_scoped on public.tbpay_profiles;
+create policy tbpay_profiles_select_scoped
+  on public.tbpay_profiles
+  for select
+  to authenticated
+  using (user_id = auth.uid() or public.tbpay_is_admin());
+
+drop policy if exists tbpay_records_select_scoped on public.tbpay_records;
+create policy tbpay_records_select_scoped
+  on public.tbpay_records
+  for select
+  to authenticated
+  using (
+    public.tbpay_is_admin()
+    or (
+      collection_name <> 'admin_config'
+      and merchant_id = public.tbpay_current_merchant_id()
+    )
+  );
+
+drop policy if exists tbpay_records_admin_delete on public.tbpay_records;
+create policy tbpay_records_admin_delete
+  on public.tbpay_records
+  for delete
+  to authenticated
+  using (public.tbpay_is_admin());
+
+revoke all on public.tbpay_profiles, public.tbpay_records from anon, authenticated;
+grant select on public.tbpay_profiles, public.tbpay_records to authenticated;
+grant delete on public.tbpay_records to authenticated;
+
+create or replace function public.tbpay_commit_records(p_writes jsonb)
+returns void
+language plpgsql
+security definer
+set search_path = pg_catalog, public
+as $$
+declare
+  v_uid uuid := auth.uid();
+  v_role text;
+  v_merchant_id text;
+  v_item jsonb;
+  v_collection text;
+  v_id text;
+  v_data jsonb;
+  v_current jsonb;
+  v_next jsonb;
+  v_row_merchant_id text;
+  v_exists boolean;
+  v_merge boolean;
+  v_has_expected boolean;
+  v_expected jsonb;
+  v_amount numeric;
+  v_fee numeric;
+  v_balance numeric;
+  v_pending_total numeric;
+begin
+  if v_uid is null then
+    raise exception 'Authentication required';
+  end if;
+
+  select role, merchant_id
+    into v_role, v_merchant_id
+  from public.tbpay_profiles
+  where user_id = v_uid;
+
+  if v_role is null then
+    raise exception 'Authenticated user has no TB PAY profile';
+  end if;
+
+  if p_writes is null or jsonb_typeof(p_writes) is distinct from 'array' then
+    raise exception 'Writes must be a JSON array';
+  end if;
+  if jsonb_array_length(p_writes) > 400 then
+    raise exception 'Writes must be an array containing at most 400 records';
+  end if;
+
+  for v_item in select value from jsonb_array_elements(p_writes)
+  loop
+    v_collection := v_item->>'collection';
+    v_id := v_item->>'id';
+    v_data := v_item->'data';
+    v_merge := coalesce((v_item->>'merge')::boolean, false);
+    v_has_expected := coalesce((v_item->>'has_expected')::boolean, false);
+    v_expected := v_item->'expected_data';
+
+    if v_collection is null or v_collection not in (
+      'merchants', 'deposits', 'payouts', 'activity_logs',
+      'cash_flow', 'ledger_entries', 'admin_config'
+    ) or v_id is null or length(v_id) = 0 or length(v_id) > 200
+      or jsonb_typeof(v_data) is distinct from 'object' then
+      raise exception 'Invalid TB PAY record';
+    end if;
+
+    perform pg_advisory_xact_lock(hashtextextended(v_collection || '/' || v_id, 0));
+
+    select data
+      into v_current
+    from public.tbpay_records
+    where collection_name = v_collection and doc_id = v_id
+    for update;
+    v_exists := found;
+
+    if v_has_expected and (
+      (v_exists and v_current is distinct from v_expected)
+      or (not v_exists and v_expected is not null and v_expected <> 'null'::jsonb)
+    ) then
+      raise exception 'Record changed since it was read: %/%', v_collection, v_id;
+    end if;
+
+    if v_role = 'merchant' then
+      if v_collection = 'merchants' then
+        if v_id <> v_merchant_id
+          or (v_data - array['savedBankAccounts', 'id']) <> '{}'::jsonb then
+          raise exception 'Merchants may only update their saved bank accounts';
+        end if;
+      elsif v_collection = 'deposits' then
+        if v_data->>'merchantId' is distinct from v_merchant_id then
+          raise exception 'Merchant may only submit its own deposits';
+        end if;
+        if not v_exists then
+          if v_data->>'status' is distinct from 'Pending'
+            or coalesce((v_data->>'amount')::numeric, 0) <= 0
+            or coalesce((v_data->>'fee')::numeric, -1) < 0 then
+            raise exception 'Invalid pending deposit';
+          end if;
+        elsif v_current->>'status' is distinct from 'Pending'
+          or v_data->>'status' is distinct from 'Pending'
+          or (v_data - array['utr', 'utrSubmitted']) is distinct from
+             (v_current - array['utr', 'utrSubmitted']) then
+          raise exception 'Merchants may only add a UTR to their pending deposits';
+        end if;
+      elsif v_collection = 'payouts' then
+        if v_exists or v_data->>'merchantId' is distinct from v_merchant_id
+          or v_data->>'status' is distinct from 'Pending' then
+          raise exception 'Merchants may only create their own pending withdrawals';
+        end if;
+        v_amount := coalesce((v_data->>'amount')::numeric, 0);
+        v_fee := coalesce((v_data->>'fee')::numeric, -1);
+        if v_amount <= 0 or v_fee < 0 then
+          raise exception 'Invalid pending withdrawal amount or fee';
+        end if;
+        select coalesce((data->>'balance')::numeric, 0)
+          into v_balance
+        from public.tbpay_records
+        where collection_name = 'merchants' and doc_id = v_merchant_id
+        for update;
+        if not found then
+          raise exception 'Merchant wallet is not provisioned';
+        end if;
+        select coalesce(sum(coalesce((data->>'amount')::numeric, 0) +
+                            coalesce((data->>'fee')::numeric, 0)), 0)
+          into v_pending_total
+        from public.tbpay_records
+        where collection_name = 'payouts'
+          and merchant_id = v_merchant_id
+          and data->>'status' = 'Pending';
+        if v_amount + v_fee + v_pending_total > v_balance then
+          raise exception 'Insufficient available balance for withdrawal';
+        end if;
+      elsif v_collection = 'activity_logs' then
+        if v_exists
+          or v_data->>'merchantId' is distinct from v_merchant_id
+          or v_data->>'actorUid' is distinct from v_uid::text then
+          raise exception 'Invalid merchant activity record';
+        end if;
+      else
+        raise exception 'Merchants cannot write to %', v_collection;
+      end if;
+    end if;
+
+    if v_collection = 'merchants' then
+      v_row_merchant_id := v_id;
+    else
+      v_row_merchant_id := coalesce(v_data->>'merchantId', v_current->>'merchantId');
+    end if;
+
+    if v_role = 'merchant' and v_row_merchant_id is distinct from v_merchant_id then
+      raise exception 'Merchant data must belong to the authenticated merchant';
+    end if;
+
+    if v_merge and v_exists then
+      v_next := v_current || v_data;
+    else
+      v_next := v_data;
+    end if;
+
+    insert into public.tbpay_records (collection_name, doc_id, merchant_id, data, updated_at)
+    values (v_collection, v_id, v_row_merchant_id, v_next, now())
+    on conflict (collection_name, doc_id) do update
+      set merchant_id = excluded.merchant_id,
+          data = excluded.data,
+          updated_at = excluded.updated_at;
+  end loop;
+end;
+$$;
+
+revoke all on function public.tbpay_commit_records(jsonb) from public, anon;
+grant execute on function public.tbpay_commit_records(jsonb) to authenticated;
