@@ -6,7 +6,6 @@
   <title>TB PAY - Payment Gateway & Admin Portal</title>
   <!-- Non-blocking QR Decoder library -->
   <script defer src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.min.js"></script>
-  <script defer src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
   <style>
     /* =========================================================================
        CORE RESET & SYSTEM FINTECH TYPOGRAPHY
@@ -1345,13 +1344,6 @@
        6. COMPLETE SELF-CONTAINED APPLICATION LOGIC
        ======================================================================= -->
   <script>
-    // Supabase's publishable key is intended for browser use. Access is
-    // restricted by the row-level security policies in supabase-schema.sql.
-    const supabaseConfig = {
-      url: 'https://zmdpnsmolvsscwixnpkn.supabase.co',
-      publishableKey: 'sb_publishable_gRwgl4ZdlDSuatuBxBzyPg_ankkLfuJ'
-    };
-
     // =========================================================================
     // A. CENTRALIZED APPLICATION STATE + LOCAL CACHE / CLOUD SYNC
     // =========================================================================
@@ -2041,7 +2033,7 @@
       }
 
       if (!cloudAuth || !cloudStore || !isCloudConfigured()) {
-        showToast('Supabase is not configured. Add your Supabase web config and try again.', true);
+        showToast('Login cannot be verified because the authentication service has been removed.', true);
         refreshCaptcha();
         return;
       }
@@ -4771,10 +4763,7 @@
     var CLOUD_PROFILES_TABLE = 'tbpay_profiles';
 
     function isCloudConfigured() {
-      return typeof supabaseConfig.url === 'string' &&
-        /^https:\/\/[a-z0-9-]+\.supabase\.co$/.test(supabaseConfig.url) &&
-        typeof supabaseConfig.publishableKey === 'string' &&
-        supabaseConfig.publishableKey.indexOf('sb_publishable_') === 0;
+      return false;
     }
 
     function makeCloudSnapshot(collectionName, row) {
@@ -5464,43 +5453,8 @@
       }
     }
 
-    async function initializeCloudSync() {
-      if (!isCloudConfigured()) {
-        showAppLogin();
-        return;
-      }
-      if (!window.supabase || !window.supabase.createClient) {
-        cloudInitAttempts += 1;
-        if (cloudInitAttempts <= 20) {
-          setTimeout(initializeCloudSync, 300);
-        } else {
-          console.error('Supabase SDK failed to load.');
-          showToast('Supabase could not load. Check the network and reload.', true);
-        }
-        return;
-      }
-      if (!cloudAuth) {
-        supabaseClient = window.supabase.createClient(supabaseConfig.url, supabaseConfig.publishableKey, {
-          auth: {
-            persistSession: true,
-            autoRefreshToken: true,
-            detectSessionInUrl: false
-          }
-        });
-        cloudAuth = createSupabaseAuth();
-        cloudStore = createSupabaseStore();
-        cloudPersistenceReady = Promise.resolve();
-      }
-      if (!cloudAuthObserverRegistered) {
-        cloudAuthObserverRegistered = true;
-        cloudAuth.onAuthStateChanged(function (user) {
-          if (user) restoreCloudSession(user);
-        });
-      }
-      var sessionResult = await supabaseClient.auth.getSession();
-      if (sessionResult.error) throw sessionResult.error;
-      cloudAuthUser = sessionResult.data.session ? sessionResult.data.session.user : null;
-      if (cloudAuth.currentUser) await restoreCloudSession(cloudAuth.currentUser);
+    function initializeCloudSync() {
+      showAppLogin();
     }
 
     async function signOutCloudAccount() {
