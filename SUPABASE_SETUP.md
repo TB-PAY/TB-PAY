@@ -1,35 +1,42 @@
 # TB PAY Supabase setup
 
-The website is configured to use the TB PAY Supabase project with its public
-publishable key. Never put a database password or `service_role` key in this
-repository or in the website.
+The website uses the TB PAY Supabase project and its public publishable key.
+Never put a database password, authenticator secret, or `service_role` key in
+this repository or in the website.
 
-## Set up the database
+## Database and merchant provisioning
 
-1. Open the Supabase project dashboard and go to **SQL Editor**.
-2. Open `supabase-schema.sql` from this repository, copy its full contents into
-   a new SQL query, and run it.
-3. In **Authentication → Users**, create the first administrator user with the
-   administrator's email and a new password. Do not reuse a merchant password.
-4. Copy that user's UUID. In SQL Editor, run the following after replacing the
-   placeholder with the UUID:
+1. In the Supabase dashboard, open **SQL Editor**.
+2. Copy the full `supabase-schema.sql` file from this repository into a new
+   query and run it. Re-run the full file to apply later updates; its tables,
+   policies, and functions use repeatable migrations.
+3. Keep the existing administrator Auth user. Its profile must have
+   `role = 'admin'` and `merchant_id = null`.
+4. From the repository root, authenticate the Supabase CLI and deploy the
+   protected merchant provisioning function:
 
-   ```sql
-   insert into public.tbpay_profiles (user_id, role, merchant_id)
-   values ('AUTH_USER_UUID_HERE', 'admin', null);
+   ```sh
+   npx supabase login
+   npx supabase link --project-ref hiwugfsgpradkufakzjt
+   npx supabase functions deploy create-merchant
    ```
 
-5. Sign in to the website with that administrator email and password. From the
-   admin portal, create merchant profiles.
-6. For each merchant, create a Supabase Auth user with email
-   `<merchantId>@tbpay.local`, set a new password, copy the user's UUID, then
-   run:
+   The function uses Supabase's server-side `SUPABASE_URL` and
+   `SUPABASE_SERVICE_ROLE_KEY` environment values. Never expose the service
+   role key in the website or commit it to GitHub.
+5. Sign in with the administrator account. On first sign-in, scan the
+   Google Authenticator QR and verify the current 6-digit code.
+6. In **Super Admin → User Registration**, enter a merchant name, contact
+   email, and fees, then create the profile. The form generates the merchant
+   ID; the server creates its Auth user, a one-time login password, and a
+   10-digit payment password. The login
+   email is `<merchantId>@tbpay.local`; the entered email is saved for contact.
+7. Credentials appear once in the admin dialog. Use **Copy/share details** to
+   deliver them directly and securely; credentials are not emailed
+   automatically or stored in GitHub files. On first login, the merchant must
+   enroll an authenticator app by scanning the QR and verifying its code.
+   Payment passwords are stored as salted hashes and can be changed in the
+   merchant password settings.
 
-   ```sql
-   insert into public.tbpay_profiles (user_id, role, merchant_id)
-   values ('AUTH_USER_UUID_HERE', 'merchant', 'MERCHANT_ID_HERE');
-   ```
-
-The new project starts empty. Merchant accounts and transaction records from
-the previous project are not copied automatically. Merchant passwords must be
-created again in Supabase Auth; never store them in the website or GitHub.
+This new project starts empty. Merchant accounts and transaction records from
+the previous project are not copied automatically.

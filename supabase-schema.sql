@@ -22,8 +22,24 @@ create table if not exists public.tbpay_records (
 create index if not exists tbpay_records_merchant_collection_idx
   on public.tbpay_records (merchant_id, collection_name);
 
+create schema if not exists extensions;
+create extension if not exists pgcrypto with schema extensions;
+
+create table if not exists public.tbpay_payment_credentials (
+  merchant_id text primary key,
+  password_hash text not null,
+  failed_attempts integer not null default 0,
+  locked_until timestamptz,
+  updated_at timestamptz not null default now()
+);
+alter table public.tbpay_payment_credentials
+  add column if not exists failed_attempts integer not null default 0;
+alter table public.tbpay_payment_credentials
+  add column if not exists locked_until timestamptz;
+
 alter table public.tbpay_profiles enable row level security;
 alter table public.tbpay_records enable row level security;
+alter table public.tbpay_payment_credentials enable row level security;
 
 create or replace function public.tbpay_is_admin()
 returns boolean
@@ -72,10 +88,13 @@ create policy tbpay_records_select_scoped
   for select
   to authenticated
   using (
-    public.tbpay_is_admin()
-    or (
-      collection_name <> 'admin_config'
-      and merchant_id = public.tbpay_current_merchant_id()
+    (auth.jwt()->>'aal' = 'aal2')
+    and (
+      public.tbpay_is_admin()
+      or (
+        collection_name <> 'admin_config'
+        and merchant_id = public.tbpay_current_merchant_id()
+      )
     )
   );
 
@@ -84,11 +103,146 @@ create policy tbpay_records_admin_delete
   on public.tbpay_records
   for delete
   to authenticated
-  using (public.tbpay_is_admin());
+  using (auth.jwt()->>'aal' = 'aal2' and public.tbpay_is_admin());
 
-revoke all on public.tbpay_profiles, public.tbpay_records from anon, authenticated;
+revoke all on public.tbpay_profiles, public.tbpay_records, public.tbpay_payment_credentials from anon, authenticated;
 grant select on public.tbpay_profiles, public.tbpay_records to authenticated;
 grant delete on public.tbpay_records to authenticated;
+grant all on public.tbpay_profiles, public.tbpay_records, public.tbpay_payment_credentials to service_role;
+
+create or replace function public.tbpay_set_payment_password(p_merchant_id text, p_password text)
+returns void
+language plpgsql
+security definer
+set search_path = pg_catalog, public, extensions
+as $$
+begin
+  if auth.role() is distinct from 'service_role' then
+    raise exception 'Service role required';
+  end if;
+  if p_merchant_id is null or length(p_merchant_id) = 0
+    or p_password is null or p_password !~ '^[0-9]{10}$' then
+    raise exception 'Invalid payment password input';
+  end if;
+
+  insert into public.tbpay_payment_credentials (merchant_id, password_hash, updated_at)
+  values (p_merchant_id, extensions.crypt(p_password, extensions.gen_salt('bf')), now())
+  on conflict (merchant_id) do update
+    set password_hash = excluded.password_hash,
+        updated_at = excluded.updated_at;
+end;
+$$;
+
+create or replace function public.tbpay_verify_payment_password(p_password text)
+returns boolean
+language plpgsql
+security definer
+set search_path = pg_catalog, public, extensions
+as $$
+declare
+  v_merchant_id text;
+  v_password_hash text;
+  v_failed_attempts integer;
+  v_locked_until timestamptz;
+begin
+  if auth.uid() is null or auth.jwt()->>'aal' is distinct from 'aal2' then
+    raise exception 'A verified authenticator session is required';
+  end if;
+
+  select merchant_id into v_merchant_id
+  from public.tbpay_profiles
+  where user_id = auth.uid() and role = 'merchant';
+  if v_merchant_id is null then
+    raise exception 'Merchant profile required';
+  end if;
+
+  select password_hash, failed_attempts, locked_until
+    into v_password_hash, v_failed_attempts, v_locked_until
+  from public.tbpay_payment_credentials
+  where merchant_id = v_merchant_id
+  for update;
+  if v_password_hash is null or (v_locked_until is not null and v_locked_until > now()) then
+    return false;
+  end if;
+
+  if p_password is not null and extensions.crypt(p_password, v_password_hash) = v_password_hash then
+    update public.tbpay_payment_credentials
+      set failed_attempts = 0, locked_until = null, updated_at = now()
+    where merchant_id = v_merchant_id;
+    return true;
+  end if;
+
+  v_failed_attempts := coalesce(v_failed_attempts, 0) + 1;
+  update public.tbpay_payment_credentials
+    set failed_attempts = v_failed_attempts,
+        locked_until = case when v_failed_attempts >= 5 then now() + interval '15 minutes' else null end,
+        updated_at = now()
+  where merchant_id = v_merchant_id;
+  return false;
+end;
+$$;
+
+create or replace function public.tbpay_change_payment_password(p_current_password text, p_new_password text)
+returns boolean
+language plpgsql
+security definer
+set search_path = pg_catalog, public, extensions
+as $$
+declare
+  v_merchant_id text;
+  v_password_hash text;
+  v_failed_attempts integer;
+  v_locked_until timestamptz;
+begin
+  if auth.uid() is null or auth.jwt()->>'aal' is distinct from 'aal2' then
+    raise exception 'A verified authenticator session is required';
+  end if;
+  if p_new_password is null or p_new_password !~ '^[0-9]{10}$' then
+    raise exception 'New payment password must contain exactly 10 digits';
+  end if;
+
+  select merchant_id into v_merchant_id
+  from public.tbpay_profiles
+  where user_id = auth.uid() and role = 'merchant';
+  if v_merchant_id is null then
+    raise exception 'Merchant profile required';
+  end if;
+
+  select password_hash, failed_attempts, locked_until
+    into v_password_hash, v_failed_attempts, v_locked_until
+  from public.tbpay_payment_credentials
+  where merchant_id = v_merchant_id
+  for update;
+  if v_password_hash is null or (v_locked_until is not null and v_locked_until > now()) then
+    raise exception 'Payment password is unavailable or temporarily locked';
+  end if;
+  if p_current_password is null
+    or extensions.crypt(p_current_password, v_password_hash) <> v_password_hash then
+    v_failed_attempts := coalesce(v_failed_attempts, 0) + 1;
+    update public.tbpay_payment_credentials
+      set failed_attempts = v_failed_attempts,
+          locked_until = case when v_failed_attempts >= 5 then now() + interval '15 minutes' else null end,
+          updated_at = now()
+    where merchant_id = v_merchant_id;
+    return false;
+  end if;
+
+  update public.tbpay_payment_credentials
+    set password_hash = extensions.crypt(p_new_password, extensions.gen_salt('bf')),
+        failed_attempts = 0,
+        locked_until = null,
+        updated_at = now()
+  where merchant_id = v_merchant_id;
+  return true;
+end;
+$$;
+
+revoke all on function public.tbpay_set_payment_password(text, text) from public, anon, authenticated;
+grant execute on function public.tbpay_set_payment_password(text, text) to service_role;
+revoke all on function public.tbpay_verify_payment_password(text) from public, anon;
+grant execute on function public.tbpay_verify_payment_password(text) to authenticated;
+revoke all on function public.tbpay_change_payment_password(text, text) from public, anon;
+grant execute on function public.tbpay_change_payment_password(text, text) to authenticated;
 
 create or replace function public.tbpay_commit_records(p_writes jsonb)
 returns void
@@ -127,6 +281,9 @@ begin
 
   if v_role is null then
     raise exception 'Authenticated user has no TB PAY profile';
+  end if;
+  if auth.jwt()->>'aal' is distinct from 'aal2' then
+    raise exception 'A verified authenticator session is required';
   end if;
 
   if p_writes is null or jsonb_typeof(p_writes) is distinct from 'array' then

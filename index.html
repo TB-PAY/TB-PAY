@@ -1141,6 +1141,18 @@
       <button id="loginSubmitBtn" class="el-btn el-btn-primary" onclick="handleLoginStep()">Sign In</button>
     </div>
 
+    <div id="authenticatorStepCard" class="auth-card hidden">
+      <div class="brand-title-row"><span class="brand-title-text">Set up Google Authenticator</span></div>
+      <p id="authenticatorInstructions" style="font-size:13px;color:#606266;line-height:1.55;"></p>
+      <img id="authenticatorQr" class="hidden" alt="Authenticator setup QR code" style="display:block;width:190px;height:190px;margin:12px auto;" />
+      <p id="authenticatorSecretRow" class="hidden" style="font-size:12px;color:#606266;">Manual setup key: <code id="authenticatorSecret" class="mono" style="overflow-wrap:anywhere;"></code></p>
+      <div class="input-group">
+        <input id="authenticatorCode" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" class="el-input" placeholder="6-digit authenticator code" />
+      </div>
+      <button id="authenticatorVerifyButton" class="el-btn el-btn-primary" onclick="verifyAuthenticatorAndContinue()">Verify and continue</button>
+      <button type="button" class="el-btn el-btn-secondary" onclick="cancelAuthenticatorSetup()">Cancel sign-in</button>
+    </div>
+
   </div>
 
   <!-- =======================================================================
@@ -1358,6 +1370,7 @@
     var cloudAuth = null;
     var cloudStore = null;
     var cloudProfile = null;
+    var pendingAuthenticatorLogin = null;
     var cloudListeners = [];
     var cloudStoreReady = false;
     var cloudWriteCache = {};
@@ -2068,20 +2081,7 @@
           throw new Error('Your merchant profile is missing its merchantId.');
         }
 
-        cloudProfile = {
-          uid: credential.user.uid,
-          email: credential.user.email || idVal,
-          role: profile.role,
-          merchantId: profile.merchantId || ''
-        };
-        await loadCloudState(cloudProfile);
-        APP_STATE.adminCreds.id = cloudProfile.email;
-        pendingLoginRole = cloudProfile.role;
-        pendingUserId = cloudProfile.role === 'admin'
-          ? cloudProfile.email
-          : cloudProfile.merchantId;
-        completeAuthenticatedLogin(pendingLoginRole, pendingUserId);
-        cloudLoginInProgress = false;
+        await beginAuthenticatorLogin(credential.user, profile);
       } catch (error) {
         cloudLoginInProgress = false;
         console.error('Supabase sign-in failed.', error);
@@ -2107,6 +2107,145 @@
             : 'Sign-in failed. Check your email, password, and Supabase user profile.';
         showToast(signInMessage + signInErrorCode, true);
         refreshCaptcha();
+      }
+    }
+
+    async function beginAuthenticatorLogin(user, profile) {
+      var { data: factorData, error: factorError } = await supabaseClient.auth.mfa.listFactors();
+      if (factorError) throw factorError;
+      var verifiedFactor = (factorData.totp || []).find(function (factor) {
+        return factor.status === 'verified';
+      });
+      var factorId;
+      var qrCode = '';
+      var secret = '';
+
+      if (verifiedFactor) {
+        factorId = verifiedFactor.id;
+      } else {
+        var unverifiedFactors = (factorData.totp || []).filter(function (factor) {
+          return factor.status !== 'verified';
+        });
+        for (var factorIndex = 0; factorIndex < unverifiedFactors.length; factorIndex++) {
+          var removeResult = await supabaseClient.auth.mfa.unenroll({ factorId: unverifiedFactors[factorIndex].id });
+          if (removeResult.error) throw removeResult.error;
+        }
+        var enrolled = await supabaseClient.auth.mfa.enroll({
+          factorType: 'totp',
+          friendlyName: 'TB PAY Authenticator'
+        });
+        if (enrolled.error) throw enrolled.error;
+        factorId = enrolled.data.id;
+        qrCode = enrolled.data.totp.qr_code;
+        secret = enrolled.data.totp.secret;
+      }
+
+      pendingAuthenticatorLogin = { user: user, profile: profile, factorId: factorId };
+      document.getElementById('loginStepCard').classList.add('hidden');
+      document.getElementById('authenticatorStepCard').classList.remove('hidden');
+      document.getElementById('authenticatorCode').value = '';
+      var qr = document.getElementById('authenticatorQr');
+      var secretRow = document.getElementById('authenticatorSecretRow');
+      var instructions = document.getElementById('authenticatorInstructions');
+      if (qrCode) {
+        qr.src = /^data:image\//i.test(qrCode)
+          ? qrCode
+          : 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(qrCode);
+        qr.classList.remove('hidden');
+        secretRow.classList.remove('hidden');
+        document.getElementById('authenticatorSecret').textContent = secret;
+        instructions.textContent = 'Scan this QR code with Google Authenticator or another TOTP app, then enter the 6-digit code it displays.';
+      } else {
+        qr.removeAttribute('src');
+        qr.classList.add('hidden');
+        secretRow.classList.add('hidden');
+        document.getElementById('authenticatorSecret').textContent = '';
+        instructions.textContent = 'Enter the 6-digit code from your authenticator app to finish signing in.';
+      }
+    }
+
+    async function verifyAuthenticatorAndContinue() {
+      if (!pendingAuthenticatorLogin) return;
+      var code = (document.getElementById('authenticatorCode').value || '').replace(/\s/g, '');
+      if (!/^\d{6}$/.test(code)) {
+        showToast('Enter the current 6-digit authenticator code.', true);
+        return;
+      }
+
+      var button = document.getElementById('authenticatorVerifyButton');
+      var verificationComplete = false;
+      button.disabled = true;
+      try {
+        var result = await supabaseClient.auth.mfa.challengeAndVerify({
+          factorId: pendingAuthenticatorLogin.factorId,
+          code: code
+        });
+        if (result.error) throw result.error;
+        var assurance = await supabaseClient.auth.mfa.getAuthenticatorAssuranceLevel();
+        if (assurance.error) throw assurance.error;
+        if (!assurance.data || assurance.data.currentLevel !== 'aal2') {
+          throw new Error('Authenticator verification did not establish a secure session. Try again.');
+        }
+        verificationComplete = true;
+
+        var login = pendingAuthenticatorLogin;
+        pendingAuthenticatorLogin = null;
+        document.getElementById('authenticatorStepCard').classList.add('hidden');
+        document.getElementById('authenticatorQr').removeAttribute('src');
+        document.getElementById('authenticatorSecret').textContent = '';
+        document.getElementById('authenticatorCode').value = '';
+        cloudProfile = {
+          uid: login.user.id,
+          email: login.user.email || '',
+          role: login.profile.role,
+          merchantId: login.profile.merchantId || ''
+        };
+        await loadCloudState(cloudProfile);
+        APP_STATE.adminCreds.id = cloudProfile.email;
+        completeAuthenticatedLogin(
+          cloudProfile.role,
+          cloudProfile.role === 'admin' ? cloudProfile.email : cloudProfile.merchantId
+        );
+        cloudLoginInProgress = false;
+      } catch (error) {
+        console.error('Authenticator verification failed.', error);
+        if (verificationComplete) {
+          pendingAuthenticatorLogin = null;
+          cloudProfile = null;
+          stopCloudListeners();
+          cloudSyncReady = false;
+          cloudStoreReady = false;
+          cloudLoginInProgress = false;
+          try {
+            await cloudAuth.signOut();
+          } catch (signOutError) {
+            console.error('Could not sign out after failed data loading.', signOutError);
+          }
+          document.getElementById('authenticatorStepCard').classList.add('hidden');
+          document.getElementById('authenticatorQr').removeAttribute('src');
+          document.getElementById('authenticatorSecret').textContent = '';
+          document.getElementById('authenticatorCode').value = '';
+          document.getElementById('loginStepCard').classList.remove('hidden');
+        }
+        showToast(error.message || 'Authenticator verification failed. Check the code and try again.', true);
+      } finally {
+        button.disabled = false;
+      }
+    }
+
+    async function cancelAuthenticatorSetup() {
+      pendingAuthenticatorLogin = null;
+      document.getElementById('authenticatorStepCard').classList.add('hidden');
+      document.getElementById('authenticatorQr').removeAttribute('src');
+      document.getElementById('authenticatorSecret').textContent = '';
+      document.getElementById('authenticatorCode').value = '';
+      document.getElementById('loginStepCard').classList.remove('hidden');
+      cloudProfile = null;
+      cloudLoginInProgress = false;
+      try {
+        await cloudAuth.signOut();
+      } catch (error) {
+        console.error('Could not cancel authenticator setup cleanly.', error);
       }
     }
 
@@ -2863,8 +3002,8 @@
                 '<div id="usdtReceivePreview" class="form-field tabular-nums" style="margin-top:4px;background:#f8fafc;display:flex;align-items:center;font-weight:700;color:#16a34a;">0.00 USDT</div>' +
               '</div>' +
               '<div>' +
-                '<label style="font-size:12.5px;color:#606266;">Confirm Supabase password</label>' +
-                '<input id="usdtPin" type="password" class="form-field" autocomplete="current-password" style="margin-top:4px;" placeholder="Current account password" />' +
+                '<label style="font-size:12.5px;color:#606266;">Payment password</label>' +
+                '<input id="usdtPin" type="password" class="form-field" autocomplete="current-password" style="margin-top:4px;" placeholder="Payment password" />' +
               '</div>' +
             '</div>' +
             '<div id="usdtFeeSummary" style="margin-top:10px;font-size:12px;color:#606266;">Enter an amount above ₹10,000 to view fee &amp; USDT payout conversion.</div>' +
@@ -2894,7 +3033,7 @@
               '<div><label style="font-size:12.5px;color:#606266;">Account number</label><input id="wdAcc" class="form-field tabular-nums" style="margin-top:4px;" placeholder="Enter bank account number" /></div>' +
               '<div><label style="font-size:12.5px;color:#606266;">IFSC code</label><input id="wdIfsc" class="form-field mono" style="margin-top:4px;text-transform:uppercase;" placeholder="e.g. SBIN0001234" /></div>' +
               '<div><label style="font-size:12.5px;color:#606266;">Amount (₹)</label><input id="wdAmt" type="number" class="form-field tabular-nums" style="margin-top:4px;" placeholder="1000" /></div>' +
-              '<div><label style="font-size:12.5px;color:#606266;">Confirm Supabase password</label><input id="wdPin" type="password" class="form-field" autocomplete="current-password" style="margin-top:4px;" placeholder="Current account password" /></div>' +
+              '<div><label style="font-size:12.5px;color:#606266;">Payment password</label><input id="wdPin" type="password" class="form-field" autocomplete="current-password" style="margin-top:4px;" placeholder="Payment password" /></div>' +
             '</div>' +
             '<div style="margin-top:16px;display:flex;gap:10px;flex-wrap:wrap;align-items:center;">' +
               '<button id="submitBankWdBtn" type="button" class="btn btn-blue" onclick="submitWithdrawalRequest()">Submit Withdrawal</button>' +
@@ -3036,11 +3175,14 @@
 
     function verifyWithdrawalAuthenticator(merchant, pinCode) {
       var user = cloudAuth && cloudAuth.currentUser;
-      if (!user || !user.email || !pinCode || String(pinCode).length < 6) return Promise.resolve(false);
-      return cloudAuth.reauthenticate(user.email, String(pinCode)).then(function () {
-        return true;
+      if (!user || !user.uid || !/^\d{10}$/.test(String(pinCode || ''))) return Promise.resolve(false);
+      return supabaseClient.rpc('tbpay_verify_payment_password', {
+        p_password: String(pinCode)
+      }).then(function (result) {
+        if (result.error) throw result.error;
+        return result.data === true;
       }).catch(function (error) {
-        console.error('Supabase reauthentication failed before payout.', error);
+        console.error('Payment password verification failed before payout.', error);
         return false;
       });
     }
@@ -3069,8 +3211,8 @@
         showToast('Minimum withdrawal amount is ₹100.00', true);
         return;
       }
-      if (pin.length < 6) {
-        showToast('Enter your Supabase account password to confirm this withdrawal.', true);
+      if (!/^\d{10}$/.test(pin)) {
+        showToast('Enter your 10-digit payment password.', true);
         return;
       }
 
@@ -3087,7 +3229,7 @@
       verifyWithdrawalAuthenticator(m, pin).then(function (isValidTotp) {
         if (btn) btn.disabled = false;
         if (!isValidTotp) {
-          showToast('Supabase re-authentication failed. Check your password.', true);
+          showToast('Payment password is incorrect or unavailable.', true);
           return;
         }
 
@@ -3221,8 +3363,8 @@
         showToast('BEP-20 wallet address must start with "0x"', true);
         return;
       }
-      if (pin.length < 6) {
-        showToast('Enter your Supabase account password to confirm this withdrawal.', true);
+      if (!/^\d{10}$/.test(pin)) {
+        showToast('Enter your 10-digit payment password.', true);
         return;
       }
 
@@ -3239,7 +3381,7 @@
       verifyWithdrawalAuthenticator(m, pin).then(function (isValidTotp) {
         if (usdtBtn) usdtBtn.disabled = false;
         if (!isValidTotp) {
-          showToast('Supabase re-authentication failed. Check your password.', true);
+          showToast('Payment password is incorrect or unavailable.', true);
           return;
         }
 
@@ -3355,7 +3497,11 @@
         '<div class="card">' +
           '<div class="card-header">Payment security</div>' +
           '<div class="card-body">' +
-            '<p style="font-size:13px;color:#606266;line-height:1.55;">Payment passwords are not stored in this browser or in Supabase. Use your Supabase Authentication account security settings; never share your sign-in password.</p>' +
+            '<div style="margin-bottom:10px;"><label style="font-size:13px;color:#606266;">Current 10-digit payment password</label><input id="curPaymentPassInput" type="password" inputmode="numeric" maxlength="10" class="form-field" style="margin-top:4px;" autocomplete="current-password" /></div>' +
+            '<div style="margin-bottom:10px;"><label style="font-size:13px;color:#606266;">New 10-digit payment password</label><input id="newPaymentPassInput" type="password" inputmode="numeric" maxlength="10" class="form-field" style="margin-top:4px;" autocomplete="new-password" /></div>' +
+            '<div style="margin-bottom:12px;"><label style="font-size:13px;color:#606266;">Confirm new payment password</label><input id="confirmPaymentPassInput" type="password" inputmode="numeric" maxlength="10" class="form-field" style="margin-top:4px;" autocomplete="new-password" /></div>' +
+            '<button type="button" class="btn btn-blue" onclick="handleMerchantChangePaymentPassword()">Update payment password</button>' +
+            '<p style="font-size:12px;color:#606266;line-height:1.5;margin-top:10px;">Payment passwords are stored as salted hashes and are separate from your login password.</p>' +
           '</div>' +
         '</div>' +
       '</div>';
@@ -3399,12 +3545,46 @@
       }
     }
 
-    function handleMerchantChangePaymentPassword() {
-      showToast('Separate payment passwords are disabled; no payment password is stored.', true);
+    async function handleMerchantChangePaymentPassword() {
+      var merchant = getCurrentMerchant();
+      var currentPassword = (document.getElementById('curPaymentPassInput').value || '').trim();
+      var newPassword = (document.getElementById('newPaymentPassInput').value || '').trim();
+      var confirmPassword = (document.getElementById('confirmPaymentPassInput').value || '').trim();
+      if (!merchant || !cloudAuth || !cloudAuth.currentUser) {
+        showToast('Sign in to update the payment password.', true);
+        return;
+      }
+      if (!/^\d{10}$/.test(currentPassword) || !/^\d{10}$/.test(newPassword)) {
+        showToast('Payment passwords must contain exactly 10 digits.', true);
+        return;
+      }
+      if (newPassword !== confirmPassword) {
+        showToast('New payment passwords do not match.', true);
+        return;
+      }
+      try {
+        var result = await supabaseClient.rpc('tbpay_change_payment_password', {
+          p_current_password: currentPassword,
+          p_new_password: newPassword
+        });
+        if (result.error) throw result.error;
+        if (result.data !== true) {
+          showToast('Current payment password is incorrect or temporarily locked.', true);
+          return;
+        }
+        recordActivity('Payment Password Updated', merchant.id, merchant.balance, merchant.balance);
+        savePersistedState();
+        showToast('Payment password updated.');
+        renderViewportContent();
+      } catch (error) {
+        console.error('Unable to update payment password.', error);
+        showToast(error.message || 'Payment password update failed.', true);
+      }
     }
 
     function closeModal() {
       document.getElementById('modalBackdrop').classList.add('hidden');
+      pendingMerchantCredentials = null;
     }
 
     // -------------------------------------------------------------------------
@@ -5439,8 +5619,15 @@
         var profile = profileSnapshot.data() || {};
         if (profile.role !== 'admin' && profile.role !== 'merchant') throw new Error('Invalid Supabase user role.');
         if (profile.role === 'merchant' && !profile.merchantId) throw new Error('Merchant profile is missing merchantId.');
+        var assurance = await supabaseClient.auth.mfa.getAuthenticatorAssuranceLevel();
+        if (assurance.error) throw assurance.error;
+        if (!assurance.data || assurance.data.currentLevel !== 'aal2') {
+          cloudLoginInProgress = true;
+          await beginAuthenticatorLogin(currentUser, profile);
+          return;
+        }
         cloudProfile = {
-          uid: currentUser.uid,
+          uid: currentUser.id,
           email: currentUser.email || '',
           role: profile.role,
           merchantId: profile.merchantId || ''
@@ -5596,6 +5783,7 @@
     }
 
     var REG_DRAFT = null;
+    var pendingMerchantCredentials = null;
 
     function ensureRegDraft(forceNew) {
       if (!REG_DRAFT || forceNew) {
@@ -5618,10 +5806,11 @@
           '<td><span class="badge ' + (merchant.status === 'Active' ? 'badge-success' : 'badge-failed') + '">' + escapeHtml(merchant.status || 'Active') + '</span></td></tr>';
       }).join('');
       return '<div class="card"><div class="card-header">7. Merchant Profile Registration</div><div class="card-body">' +
-        '<p style="font-size:13px;color:#92400e;line-height:1.55;">Create the merchant profile here, then add a Supabase Auth user with email <code>&lt;merchantId&gt;@tbpay.local</code>. Insert that user UID into <code>public.tbpay_profiles</code> with role <code>merchant</code> and this merchant ID. Passwords are never stored in merchant records.</p>' +
+        '<p style="font-size:13px;color:#92400e;line-height:1.55;">Enter the merchant contact email. The secure server creates a login ID, one-time login password, and separate payment password. The merchant must enroll Google Authenticator on first sign-in. Credentials are shown only once so you can share them securely.</p>' +
         '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;">' +
           '<label>Merchant name<input id="regMerchantName" class="form-field" value="' + escapeHtml(draft.name) + '" /></label>' +
           '<label>Merchant ID<input id="regMerchantId" class="form-field tabular-nums" value="' + escapeHtml(draft.id) + '" readonly /></label>' +
+          '<label>Merchant contact email<input id="regMerchantEmail" class="form-field" type="email" autocomplete="email" placeholder="merchant@example.com" /></label>' +
           '<label>Pay-in fee (%)<input id="regInFee" class="form-field" type="number" step="0.1" value="' + draft.payInFee + '" /></label>' +
           '<label>Payout fee (%)<input id="regOutFee" class="form-field" type="number" step="0.1" value="' + draft.payoutFee + '" /></label>' +
         '</div><div style="display:flex;gap:8px;margin-top:12px;">' +
@@ -5634,39 +5823,135 @@
         '</table></div></div>';
     }
 
-    function registerNewMerchantAccount() {
+    async function registerNewMerchantAccount() {
       var nameInput = document.getElementById('regMerchantName');
       var idInput = document.getElementById('regMerchantId');
       var merchantId = idInput ? idInput.value.trim() : '';
       var name = nameInput ? nameInput.value.trim() : '';
+      var emailInput = document.getElementById('regMerchantEmail');
+      var email = emailInput ? emailInput.value.trim() : '';
       var payInFee = Number(document.getElementById('regInFee').value);
       var payoutFee = Number(document.getElementById('regOutFee').value);
+      if (!cloudProfileIsAdmin() || !cloudAuth || !cloudAuth.currentUser) {
+        showToast('Sign in as an administrator to register merchants.', true);
+        return;
+      }
       if (!merchantId || APP_STATE.merchants.some(function (merchant) { return merchant.id === merchantId; })) {
         showToast('Merchant ID is missing or already registered.', true);
+        return;
+      }
+      if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        showToast('Enter a valid merchant contact email.', true);
         return;
       }
       if (!Number.isFinite(payInFee) || !Number.isFinite(payoutFee) || payInFee < 0 || payoutFee < 0) {
         showToast('Enter valid non-negative fee percentages.', true);
         return;
       }
-      APP_STATE.merchants.unshift({
-        id: merchantId,
-        name: name || ('MERCHANT ' + merchantId),
-        phone: '',
-        balance: 0,
-        availableBalance: 0,
-        inProcessBalance: 0,
-        savedBankAccounts: [],
-        status: 'Active',
-        payInFee: payInFee,
-        payoutFee: payoutFee,
-        extraPayoutFee: 10
-      });
+
+      var button = document.querySelector('#viewport button[onclick="registerNewMerchantAccount()"]');
+      if (button) button.disabled = true;
+      try {
+        var sessionResult = await supabaseClient.auth.getSession();
+        if (sessionResult.error) throw sessionResult.error;
+        var session = sessionResult.data.session;
+        if (!session || !session.access_token) throw new Error('Your administrator session expired. Sign in again.');
+
+        var response = await fetch(supabaseConfig.url + '/functions/v1/create-merchant', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': 'Bearer ' + session.access_token,
+            'apikey': supabaseConfig.publishableKey
+          },
+          body: JSON.stringify({
+            merchantId: merchantId,
+            name: name,
+            email: email,
+            payInFee: payInFee,
+            payoutFee: payoutFee
+          })
+        });
+        var result = await response.json();
+        if (!response.ok) throw new Error(result.error || 'Merchant account creation failed.');
+        APP_STATE.merchants.unshift(result.merchant);
+        pendingMerchantCredentials = result;
+      } catch (error) {
+        console.error('Unable to register merchant account.', error);
+        showToast(error.message || 'Merchant account could not be created.', true);
+        return;
+      } finally {
+        if (button) button.disabled = false;
+      }
+
       recordActivity('Merchant Profile Created', merchantId, 0, 0);
-      savePersistedState();
+      try {
+        savePersistedState();
+      } catch (error) {
+        console.error('Merchant was created but local state could not be saved.', error);
+        showToast('Merchant was created, but this browser could not save its local cache.', true);
+      }
       ensureRegDraft(true);
       renderViewportContent();
-      showToast('Profile created. Add the Supabase Auth user and its tbpay_profiles row before sign-in.');
+      showMerchantCredentialsModal();
+      showToast('Merchant account created. Save or share the credentials now; they will not be shown again.');
+    }
+
+    function showMerchantCredentialsModal() {
+      if (!pendingMerchantCredentials) return;
+      var credentials = pendingMerchantCredentials;
+      document.getElementById('modalContent').innerHTML =
+        '<div class="card-header"><span>Merchant Login Details</span><span style="cursor:pointer;font-size:18px;" onclick="closeModal()">×</span></div>' +
+        '<div class="card-body">' +
+          '<p style="font-size:13px;color:#92400e;line-height:1.5;">These credentials are shown once. Share them directly with the merchant; do not save them in a public file.</p>' +
+          '<div class="kv-row"><span class="kv-label">Contact email</span><span>' + escapeHtml(credentials.merchant.email) + '</span></div>' +
+          '<div class="kv-row"><span class="kv-label">Merchant ID</span><span class="mono">' + escapeHtml(credentials.loginId) + '</span></div>' +
+          '<div class="kv-row"><span class="kv-label">Login password</span><span class="mono">' + escapeHtml(credentials.loginPassword) + '</span></div>' +
+          '<div class="kv-row"><span class="kv-label">Payment password</span><span class="mono">' + escapeHtml(credentials.paymentPassword) + '</span></div>' +
+          '<p style="font-size:12px;color:#606266;">On first sign-in, the merchant must scan the Google Authenticator QR and verify a code.</p>' +
+          '<button type="button" class="btn btn-blue" onclick="shareMerchantCredentials()">Copy/share details</button> ' +
+          '<button type="button" class="btn btn-outline" onclick="closeModal()">Close</button>' +
+        '</div>';
+      document.getElementById('modalBackdrop').classList.remove('hidden');
+    }
+
+    async function shareMerchantCredentials() {
+      if (!pendingMerchantCredentials) {
+        showToast('These credentials are no longer available. Reset the merchant password instead.', true);
+        return;
+      }
+      var credentials = pendingMerchantCredentials;
+      var details = [
+        'TB PAY merchant account',
+        'Contact email: ' + credentials.merchant.email,
+        'Merchant ID: ' + credentials.loginId,
+        'Login password (change after sign-in): ' + credentials.loginPassword,
+        'Payment password: ' + credentials.paymentPassword,
+        'Sign in: https://tb-pay.github.io/TB-PAY/',
+        'On first sign-in, scan the Google Authenticator QR and verify the code.'
+      ].join('\n');
+      try {
+        if (navigator.share) {
+          await navigator.share({ title: 'TB PAY merchant login details', text: details });
+        } else {
+          if (!navigator.clipboard || !navigator.clipboard.writeText) {
+            throw new Error('Secure clipboard access is unavailable in this browser.');
+          }
+          await navigator.clipboard.writeText(details);
+          showToast('Merchant details copied. Send them directly and securely.');
+        }
+        pendingMerchantCredentials = null;
+        var content = document.getElementById('modalContent');
+        if (content) {
+          content.innerHTML = '<div class="card-header">Merchant Login Details</div><div class="card-body">' +
+            '<p>Details have been shared. They will not be shown again.</p>' +
+            '<button type="button" class="btn btn-outline" onclick="closeModal()">Close</button></div>';
+        }
+      } catch (error) {
+        if (error && error.name === 'AbortError') return;
+        console.error('Could not share merchant details.', error);
+        showToast('Could not share details. Copy them manually before closing this dialog.', true);
+      }
     }
 
     function createCloudActivity(action, merchantId, beforeBalance, afterBalance, details) {
