@@ -1094,7 +1094,6 @@
   <div id="authScreen">
     <canvas id="loginSkyCanvas"></canvas>
 
-    <!-- Step 1: Credentials Login Form -->
     <div id="loginStepCard" class="auth-card">
       <div class="brand-title-row">
         <svg width="28" height="28" viewBox="0 0 32 32" fill="none">
@@ -1104,40 +1103,7 @@
         </svg>
         <span class="brand-title-text">TB PAY</span>
       </div>
-
-      <div class="input-group">
-        <span class="input-icon">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"></path>
-            <circle cx="12" cy="7" r="4"></circle>
-          </svg>
-        </span>
-        <input id="loginUsername" type="text" class="el-input" value="" placeholder="Merchant ID or Admin Email" autocomplete="username" />
-      </div>
-
-      <div class="input-group">
-        <span class="input-icon">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect>
-            <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
-          </svg>
-        </span>
-        <input id="loginPassword" type="password" class="el-input" value="" placeholder="Password" autocomplete="current-password" />
-      </div>
-
-      <div class="captcha-row">
-        <div class="input-group" style="margin-bottom:0;flex:1;">
-          <span class="input-icon">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-              <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
-            </svg>
-          </span>
-          <input id="loginCaptchaInput" type="text" class="el-input" value="" placeholder="Captcha" maxlength="4" autocomplete="off" autocapitalize="characters" spellcheck="false" />
-        </div>
-        <div id="captchaBox" class="captcha-box" onclick="refreshCaptcha()" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();refreshCaptcha();}" role="button" tabindex="0" title="Click to refresh captcha" aria-label="Captcha code, click to refresh"></div>
-      </div>
-
-      <button id="loginSubmitBtn" class="el-btn el-btn-primary" onclick="handleLoginStep()">Sign In</button>
+      <p style="margin:0;color:#606266;text-align:center;">Merchant login is unavailable because authentication has been removed.</p>
     </div>
 
   </div>
@@ -2085,19 +2051,7 @@
           await cloudAuth.signOut();
         }
         var signInErrorCode = error && error.code ? ' (' + error.code + ')' : '';
-        var knownSetupError = error.message && (
-          error.message.indexOf('Your Supabase user profile has not been provisioned.') === 0 ||
-          error.message.indexOf('Your Supabase user profile has an invalid role.') === 0 ||
-          error.message.indexOf('Your merchant profile is missing its merchantId.') === 0 ||
-          error.message.indexOf('Your merchant record has not been provisioned.') === 0 ||
-          error.message.indexOf('Supabase denied ') === 0
-        );
-        var signInMessage = knownSetupError
-          ? error.message
-          : merchantIdLogin && error.code === 'invalid_credentials'
-            ? 'Invalid Merchant ID or password. Merchant ID sign-in uses Supabase Auth email ' + authEmail + '; verify that this account and its tbpay_profiles merchant mapping exist.'
-            : 'Sign-in failed. Check your email, password, and Supabase user profile.';
-        showToast(signInMessage + signInErrorCode, true);
+        showToast('Sign-in failed. Check your Login ID and password.' + signInErrorCode, true);
         refreshCaptcha();
       }
     }
