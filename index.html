@@ -2098,7 +2098,9 @@
           error.message.indexOf('Your merchant record has not been provisioned.') === 0 ||
           error.message.indexOf('Supabase denied ') === 0
         );
-        var signInMessage = knownSetupError
+        var signInMessage = error.code === '22P02'
+          ? 'Supabase database error: ' + (error.message || 'invalid database value') + '. Verify the SQL setup and admin profile.'
+          : knownSetupError
           ? error.message
           : merchantIdLogin && error.code === 'invalid_credentials'
             ? 'Invalid Merchant ID or password. Merchant ID sign-in uses Supabase Auth email ' + authEmail + '; verify that this account and its tbpay_profiles merchant mapping exist.'
