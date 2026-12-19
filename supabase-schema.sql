@@ -121,7 +121,7 @@ begin
     raise exception 'Service role required';
   end if;
   if p_merchant_id is null or length(p_merchant_id) = 0
-    or p_password is null or p_password !~ '^[0-9]{10}$' then
+    or p_password is null or p_password !~ '^[0-9]{6}$' then
     raise exception 'Invalid payment password input';
   end if;
 
@@ -197,8 +197,8 @@ begin
   if auth.uid() is null or auth.jwt()->>'aal' is distinct from 'aal2' then
     raise exception 'A verified authenticator session is required';
   end if;
-  if p_new_password is null or p_new_password !~ '^[0-9]{10}$' then
-    raise exception 'New payment password must contain exactly 10 digits';
+  if p_new_password is null or p_new_password !~ '^[0-9]{6}$' then
+    raise exception 'New payment password must contain exactly 6 digits';
   end if;
 
   select merchant_id into v_merchant_id
@@ -237,12 +237,44 @@ begin
 end;
 $$;
 
+create or replace function public.tbpay_complete_first_login()
+returns boolean
+language plpgsql
+security definer
+set search_path = pg_catalog, public
+as $$
+declare
+  v_merchant_id text;
+begin
+  if auth.uid() is null or auth.jwt()->>'aal' is distinct from 'aal2' then
+    raise exception 'A verified authenticator session is required';
+  end if;
+
+  select merchant_id into v_merchant_id
+  from public.tbpay_profiles
+  where user_id = auth.uid() and role = 'merchant';
+  if v_merchant_id is null then
+    raise exception 'Merchant profile required';
+  end if;
+
+  update public.tbpay_records
+  set data = jsonb_set(data, '{isFirstLogin}', 'false'::jsonb, true),
+      updated_at = now()
+  where collection_name = 'merchants'
+    and doc_id = v_merchant_id
+    and data->>'isFirstLogin' = 'true';
+  return found;
+end;
+$$;
+
 revoke all on function public.tbpay_set_payment_password(text, text) from public, anon, authenticated;
 grant execute on function public.tbpay_set_payment_password(text, text) to service_role;
 revoke all on function public.tbpay_verify_payment_password(text) from public, anon;
 grant execute on function public.tbpay_verify_payment_password(text) to authenticated;
 revoke all on function public.tbpay_change_payment_password(text, text) from public, anon;
 grant execute on function public.tbpay_change_payment_password(text, text) to authenticated;
+revoke all on function public.tbpay_complete_first_login() from public, anon;
+grant execute on function public.tbpay_complete_first_login() to authenticated;
 
 create or replace function public.tbpay_commit_records(p_writes jsonb)
 returns void

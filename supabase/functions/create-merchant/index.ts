@@ -28,6 +28,24 @@ function randomString(length: number, alphabet: string) {
   return result.join("");
 }
 
+function randomLoginPassword() {
+  const groups = [
+    "ABCDEFGHJKLMNPQRSTUVWXYZ",
+    "abcdefghijkmnopqrstuvwxyz",
+    "23456789",
+    "!@#$%_-",
+  ];
+  const alphabet = groups.join("");
+  const characters = groups.map((group) => randomString(1, group));
+  characters.push(randomString(6, alphabet));
+  const shuffle = crypto.getRandomValues(new Uint32Array(characters.length));
+  for (let index = characters.length - 1; index > 0; index--) {
+    const swapIndex = shuffle[index] % (index + 1);
+    [characters[index], characters[swapIndex]] = [characters[swapIndex], characters[index]];
+  }
+  return characters.join("");
+}
+
 Deno.serve(async (request) => {
   const origin = request.headers.get("Origin");
   if (origin && origin !== "https://tb-pay.github.io") {
@@ -80,17 +98,25 @@ Deno.serve(async (request) => {
     if (!/^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$/i.test(contactEmail)) {
       return jsonResponse({ error: "Enter a valid merchant contact email" }, 400);
     }
-    if (!/^[a-z0-9_-]{3,64}$/i.test(merchantId)) {
-      return jsonResponse({ error: "Generated merchant ID is invalid" }, 400);
+    if (!/^\d{8}$/.test(merchantId)) {
+      return jsonResponse({ error: "Generated merchant ID must contain exactly 8 digits" }, 400);
     }
     if (!Number.isFinite(payInFee) || !Number.isFinite(payoutFee) ||
       payInFee < 0 || payInFee > 100 || payoutFee < 0 || payoutFee > 100) {
       return jsonResponse({ error: "Fee percentages must be between 0 and 100" }, 400);
     }
 
+    const { data: existingMerchant, error: existingMerchantError } = await adminClient
+      .from("tbpay_profiles")
+      .select("user_id")
+      .eq("merchant_id", merchantId)
+      .maybeSingle();
+    if (existingMerchantError) throw existingMerchantError;
+    if (existingMerchant) return jsonResponse({ error: "Merchant ID is already registered. Generate another ID." }, 409);
+
     const authEmail = `${merchantId.toLowerCase()}@tbpay.local`;
-    const loginPassword = randomString(24, "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%_-");
-    const paymentPassword = randomString(10, "23456789");
+    const loginPassword = randomLoginPassword();
+    const paymentPassword = randomString(6, "0123456789");
     const { data: created, error: createError } = await adminClient.auth.admin.createUser({
       email: authEmail,
       password: loginPassword,
@@ -106,6 +132,8 @@ Deno.serve(async (request) => {
       id: merchantId,
       name: name || `MERCHANT ${merchantId}`,
       email: contactEmail,
+      isFirstLogin: true,
+      createdAt: new Date().toISOString(),
       phone: "",
       balance: 0,
       availableBalance: 0,

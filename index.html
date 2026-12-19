@@ -2189,6 +2189,10 @@
         verificationComplete = true;
 
         var login = pendingAuthenticatorLogin;
+        if (login.profile.role === 'merchant') {
+          var firstLoginResult = await supabaseClient.rpc('tbpay_complete_first_login');
+          if (firstLoginResult.error) throw firstLoginResult.error;
+        }
         pendingAuthenticatorLogin = null;
         document.getElementById('authenticatorStepCard').classList.add('hidden');
         document.getElementById('authenticatorQr').removeAttribute('src');
@@ -3003,7 +3007,7 @@
               '</div>' +
               '<div>' +
                 '<label style="font-size:12.5px;color:#606266;">Payment password</label>' +
-                '<input id="usdtPin" type="password" class="form-field" autocomplete="current-password" style="margin-top:4px;" placeholder="Payment password" />' +
+                '<input id="usdtPin" type="password" inputmode="numeric" maxlength="10" class="form-field" autocomplete="current-password" style="margin-top:4px;" placeholder="Payment password" />' +
               '</div>' +
             '</div>' +
             '<div id="usdtFeeSummary" style="margin-top:10px;font-size:12px;color:#606266;">Enter an amount above ₹10,000 to view fee &amp; USDT payout conversion.</div>' +
@@ -3033,7 +3037,7 @@
               '<div><label style="font-size:12.5px;color:#606266;">Account number</label><input id="wdAcc" class="form-field tabular-nums" style="margin-top:4px;" placeholder="Enter bank account number" /></div>' +
               '<div><label style="font-size:12.5px;color:#606266;">IFSC code</label><input id="wdIfsc" class="form-field mono" style="margin-top:4px;text-transform:uppercase;" placeholder="e.g. SBIN0001234" /></div>' +
               '<div><label style="font-size:12.5px;color:#606266;">Amount (₹)</label><input id="wdAmt" type="number" class="form-field tabular-nums" style="margin-top:4px;" placeholder="1000" /></div>' +
-              '<div><label style="font-size:12.5px;color:#606266;">Payment password</label><input id="wdPin" type="password" class="form-field" autocomplete="current-password" style="margin-top:4px;" placeholder="Payment password" /></div>' +
+              '<div><label style="font-size:12.5px;color:#606266;">Payment password</label><input id="wdPin" type="password" inputmode="numeric" maxlength="10" class="form-field" autocomplete="current-password" style="margin-top:4px;" placeholder="Payment password" /></div>' +
             '</div>' +
             '<div style="margin-top:16px;display:flex;gap:10px;flex-wrap:wrap;align-items:center;">' +
               '<button id="submitBankWdBtn" type="button" class="btn btn-blue" onclick="submitWithdrawalRequest()">Submit Withdrawal</button>' +
@@ -3211,8 +3215,8 @@
         showToast('Minimum withdrawal amount is ₹100.00', true);
         return;
       }
-      if (!/^\d{10}$/.test(pin)) {
-        showToast('Enter your 10-digit payment password.', true);
+      if (!/^(?:\d{6}|\d{10})$/.test(pin)) {
+        showToast('Enter your 6-digit PIN or existing 10-digit payment password.', true);
         return;
       }
 
@@ -3363,8 +3367,8 @@
         showToast('BEP-20 wallet address must start with "0x"', true);
         return;
       }
-      if (!/^\d{10}$/.test(pin)) {
-        showToast('Enter your 10-digit payment password.', true);
+      if (!/^(?:\d{6}|\d{10})$/.test(pin)) {
+        showToast('Enter your 6-digit PIN or existing 10-digit payment password.', true);
         return;
       }
 
@@ -3497,9 +3501,9 @@
         '<div class="card">' +
           '<div class="card-header">Payment security</div>' +
           '<div class="card-body">' +
-            '<div style="margin-bottom:10px;"><label style="font-size:13px;color:#606266;">Current 10-digit payment password</label><input id="curPaymentPassInput" type="password" inputmode="numeric" maxlength="10" class="form-field" style="margin-top:4px;" autocomplete="current-password" /></div>' +
-            '<div style="margin-bottom:10px;"><label style="font-size:13px;color:#606266;">New 10-digit payment password</label><input id="newPaymentPassInput" type="password" inputmode="numeric" maxlength="10" class="form-field" style="margin-top:4px;" autocomplete="new-password" /></div>' +
-            '<div style="margin-bottom:12px;"><label style="font-size:13px;color:#606266;">Confirm new payment password</label><input id="confirmPaymentPassInput" type="password" inputmode="numeric" maxlength="10" class="form-field" style="margin-top:4px;" autocomplete="new-password" /></div>' +
+            '<div style="margin-bottom:10px;"><label style="font-size:13px;color:#606266;">Current payment password</label><input id="curPaymentPassInput" type="password" inputmode="numeric" maxlength="10" class="form-field" style="margin-top:4px;" autocomplete="current-password" /></div>' +
+            '<div style="margin-bottom:10px;"><label style="font-size:13px;color:#606266;">New 6-digit payment password</label><input id="newPaymentPassInput" type="password" inputmode="numeric" maxlength="6" class="form-field" style="margin-top:4px;" autocomplete="new-password" /></div>' +
+            '<div style="margin-bottom:12px;"><label style="font-size:13px;color:#606266;">Confirm new 6-digit payment password</label><input id="confirmPaymentPassInput" type="password" inputmode="numeric" maxlength="6" class="form-field" style="margin-top:4px;" autocomplete="new-password" /></div>' +
             '<button type="button" class="btn btn-blue" onclick="handleMerchantChangePaymentPassword()">Update payment password</button>' +
             '<p style="font-size:12px;color:#606266;line-height:1.5;margin-top:10px;">Payment passwords are stored as salted hashes and are separate from your login password.</p>' +
           '</div>' +
@@ -3554,8 +3558,8 @@
         showToast('Sign in to update the payment password.', true);
         return;
       }
-      if (!/^\d{10}$/.test(currentPassword) || !/^\d{10}$/.test(newPassword)) {
-        showToast('Payment passwords must contain exactly 10 digits.', true);
+      if (!/^(?:\d{6}|\d{10})$/.test(currentPassword) || !/^\d{6}$/.test(newPassword)) {
+        showToast('Enter your current PIN and a new 6-digit payment password.', true);
         return;
       }
       if (newPassword !== confirmPassword) {
@@ -4447,16 +4451,23 @@
       showToast('Manage administrator credentials in Supabase Authentication.', true);
     }
 
-    // Generate merchant profile IDs without creating authentication credentials.
+    // Generate an 8-digit merchant ID with a cryptographically secure random source.
     function generateRandomMerchantId() {
-      var suffix = Math.floor(111 + Math.random() * 889); // 111 to 999
-      var candidate = '100777' + suffix;
-      var exists = APP_STATE.merchants.some(function (m) { return m.id === candidate; });
-      if (exists) {
-        suffix = ((suffix - 111 + 7) % 889) + 111;
-        candidate = '100777' + suffix;
+      var random = new Uint32Array(1);
+      var range = 60000000;
+      var limit = Math.floor(0x100000000 / range) * range;
+      for (var attempt = 0; attempt < 20; attempt++) {
+        window.crypto.getRandomValues(random);
+        if (random[0] >= limit) {
+          attempt--;
+          continue;
+        }
+        var candidate = String(40000000 + (random[0] % range));
+        if (!APP_STATE.merchants.some(function (merchant) { return merchant.id === candidate; })) {
+          return candidate;
+        }
       }
-      return candidate;
+      throw new Error('Could not generate an available Merchant ID. Try again.');
     }
 
     function generateRandomHex32() {
@@ -5805,16 +5816,16 @@
           '<td class="tabular-nums">' + formatINR(merchant.balance || 0) + '</td>' +
           '<td><span class="badge ' + (merchant.status === 'Active' ? 'badge-success' : 'badge-failed') + '">' + escapeHtml(merchant.status || 'Active') + '</span></td></tr>';
       }).join('');
-      return '<div class="card"><div class="card-header">7. Merchant Profile Registration</div><div class="card-body">' +
-        '<p style="font-size:13px;color:#92400e;line-height:1.55;">Enter the merchant contact email. The secure server creates a login ID, one-time login password, and separate payment password. The merchant must enroll Google Authenticator on first sign-in. Credentials are shown only once so you can share them securely.</p>' +
+      return '<div class="card"><div class="card-header">7. Register New Merchant</div><div class="card-body">' +
+        '<p style="font-size:13px;color:#92400e;line-height:1.55;">Enter the contact email and optional business name. The secure server creates a unique 8-digit Merchant ID, a one-time 10-character login password, and a 6-digit payment PIN. The merchant enrolls Google Authenticator on first sign-in. Credentials are shown only once.</p>' +
         '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;">' +
-          '<label>Merchant name<input id="regMerchantName" class="form-field" value="' + escapeHtml(draft.name) + '" /></label>' +
+          '<label>Business name (optional)<input id="regMerchantName" class="form-field" value="' + escapeHtml(draft.name) + '" /></label>' +
           '<label>Merchant ID<input id="regMerchantId" class="form-field tabular-nums" value="' + escapeHtml(draft.id) + '" readonly /></label>' +
           '<label>Merchant contact email<input id="regMerchantEmail" class="form-field" type="email" autocomplete="email" placeholder="merchant@example.com" /></label>' +
           '<label>Pay-in fee (%)<input id="regInFee" class="form-field" type="number" step="0.1" value="' + draft.payInFee + '" /></label>' +
           '<label>Payout fee (%)<input id="regOutFee" class="form-field" type="number" step="0.1" value="' + draft.payoutFee + '" /></label>' +
         '</div><div style="display:flex;gap:8px;margin-top:12px;">' +
-          '<button class="btn btn-green" onclick="registerNewMerchantAccount()">Create merchant profile</button>' +
+          '<button class="btn btn-green" onclick="registerNewMerchantAccount()">Register New Merchant</button>' +
           '<button class="btn btn-outline" onclick="ensureRegDraft(true);renderViewportContent()">Generate another ID</button>' +
         '</div></div></div>' +
         '<div class="card"><div class="card-header">Merchant Profiles</div><div class="card-body" style="overflow-x:auto;"><table>' +
@@ -5903,19 +5914,26 @@
       document.getElementById('modalContent').innerHTML =
         '<div class="card-header"><span>Merchant Login Details</span><span style="cursor:pointer;font-size:18px;" onclick="closeModal()">×</span></div>' +
         '<div class="card-body">' +
-          '<p style="font-size:13px;color:#92400e;line-height:1.5;">These credentials are shown once. Share them directly with the merchant; do not save them in a public file.</p>' +
+          '<p style="font-size:13px;color:#92400e;line-height:1.5;">These credentials are shown once. Only send them to the intended merchant. The Authenticator QR and setup key are created for the merchant on first sign-in and are never shared from this admin screen.</p>' +
           '<div class="kv-row"><span class="kv-label">Contact email</span><span>' + escapeHtml(credentials.merchant.email) + '</span></div>' +
           '<div class="kv-row"><span class="kv-label">Merchant ID</span><span class="mono">' + escapeHtml(credentials.loginId) + '</span></div>' +
           '<div class="kv-row"><span class="kv-label">Login password</span><span class="mono">' + escapeHtml(credentials.loginPassword) + '</span></div>' +
           '<div class="kv-row"><span class="kv-label">Payment password</span><span class="mono">' + escapeHtml(credentials.paymentPassword) + '</span></div>' +
-          '<p style="font-size:12px;color:#606266;">On first sign-in, the merchant must scan the Google Authenticator QR and verify a code.</p>' +
-          '<button type="button" class="btn btn-blue" onclick="shareMerchantCredentials()">Copy/share details</button> ' +
+          '<p style="font-size:12px;color:#606266;">The merchant scans their Google Authenticator QR on first sign-in. Credentials are handed to the app you select below.</p>' +
+          '<p style="font-size:13px;font-weight:700;color:#1f2937;">Send Details to Merchant</p>' +
+          '<div style="display:flex;gap:8px;flex-wrap:wrap;">' +
+            '<button type="button" class="btn btn-blue" onclick="shareMerchantCredentials(\'native\')">Send Details to Merchant</button>' +
+            '<button type="button" class="btn btn-blue" onclick="shareMerchantCredentials(\'copy\')">Copy All Credentials</button>' +
+            '<button type="button" class="btn btn-outline" onclick="shareMerchantCredentials(\'email\')">Send via Email</button>' +
+            '<button type="button" class="btn btn-outline" onclick="shareMerchantCredentials(\'whatsapp\')">WhatsApp</button>' +
+            '<button type="button" class="btn btn-outline" onclick="shareMerchantCredentials(\'telegram\')">Telegram</button>' +
+          '</div>' +
           '<button type="button" class="btn btn-outline" onclick="closeModal()">Close</button>' +
         '</div>';
       document.getElementById('modalBackdrop').classList.remove('hidden');
     }
 
-    async function shareMerchantCredentials() {
+    async function shareMerchantCredentials(channel) {
       if (!pendingMerchantCredentials) {
         showToast('These credentials are no longer available. Reset the merchant password instead.', true);
         return;
@@ -5931,20 +5949,41 @@
         'On first sign-in, scan the Google Authenticator QR and verify the code.'
       ].join('\n');
       try {
-        if (navigator.share) {
+        if (channel === 'native' && navigator.share) {
           await navigator.share({ title: 'TB PAY merchant login details', text: details });
-        } else {
+        } else if (channel === 'native') {
+          if (!navigator.clipboard || !navigator.clipboard.writeText) {
+            throw new Error('Secure sharing and clipboard access are unavailable in this browser.');
+          }
+          await navigator.clipboard.writeText(details);
+          showToast('All merchant credentials copied; share them with the merchant.');
+        } else if (channel === 'copy') {
           if (!navigator.clipboard || !navigator.clipboard.writeText) {
             throw new Error('Secure clipboard access is unavailable in this browser.');
           }
           await navigator.clipboard.writeText(details);
-          showToast('Merchant details copied. Send them directly and securely.');
+          showToast('All merchant credentials copied.');
+        } else if (channel === 'email') {
+          var subject = encodeURIComponent('Your TB PAY merchant login details');
+          var body = encodeURIComponent(details);
+          window.open('mailto:' + encodeURIComponent(credentials.merchant.email) + '?subject=' + subject + '&body=' + body, '_blank');
+        } else if (channel === 'whatsapp') {
+          window.open('https://wa.me/?text=' + encodeURIComponent(details), '_blank', 'noopener,noreferrer');
+        } else if (channel === 'telegram') {
+          window.open(
+            'https://t.me/share/url?url=' + encodeURIComponent('https://tb-pay.github.io/TB-PAY/') +
+              '&text=' + encodeURIComponent(details),
+            '_blank',
+            'noopener,noreferrer'
+          );
+        } else {
+          throw new Error('Choose a supported sharing option.');
         }
         pendingMerchantCredentials = null;
         var content = document.getElementById('modalContent');
         if (content) {
           content.innerHTML = '<div class="card-header">Merchant Login Details</div><div class="card-body">' +
-            '<p>Details have been shared. They will not be shown again.</p>' +
+            '<p>Details were handed to the selected app or copied. They will not be shown again.</p>' +
             '<button type="button" class="btn btn-outline" onclick="closeModal()">Close</button></div>';
         }
       } catch (error) {

@@ -26,17 +26,20 @@ this repository or in the website.
    role key in the website or commit it to GitHub.
 5. Sign in with the administrator account. On first sign-in, scan the
    Google Authenticator QR and verify the current 6-digit code.
-6. In **Super Admin → User Registration**, enter a merchant name, contact
-   email, and fees, then create the profile. The form generates the merchant
-   ID; the server creates its Auth user, a one-time login password, and a
-   10-digit payment password. The login
+6. In **Super Admin → User Registration**, enter an optional merchant name,
+   contact email, and fees, then create the profile. The form generates an
+   8-digit merchant ID; the server creates its Auth user, a one-time 10-character
+   login password, and a 6-digit payment PIN. The login
    email is `<merchantId>@tbpay.local`; the entered email is saved for contact.
-7. Credentials appear once in the admin dialog. Use **Copy/share details** to
-   deliver them directly and securely; credentials are not emailed
-   automatically or stored in GitHub files. On first login, the merchant must
-   enroll an authenticator app by scanning the QR and verifying its code.
-   Payment passwords are stored as salted hashes and can be changed in the
-   merchant password settings.
+7. Credentials appear once in the admin dialog. Use **Copy All Credentials**,
+   **Send via Email**, **WhatsApp**, or **Telegram** to deliver them. The
+   selected app receives the credentials; send them only to the intended
+   merchant. On the merchant's first login, Supabase Auth generates the
+   authenticator QR and setup key for that merchant to scan and verify. The
+   TOTP secret is not saved in the merchant record or shared by the admin.
+   The first-login marker is cleared after successful MFA. Payment PINs are
+   stored as salted hashes and can be changed in merchant settings. Existing
+   10-digit payment passwords remain valid until changed to a 6-digit PIN.
 
 This new project starts empty. Merchant accounts and transaction records from
 the previous project are not copied automatically.
