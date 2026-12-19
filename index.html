@@ -2047,11 +2047,12 @@
       }
 
       cloudLoginInProgress = true;
+      var merchantIdLogin = idVal.indexOf('@') === -1;
+      var authEmail = merchantIdLogin
+        ? idVal.toLowerCase() + '@tbpay.local'
+        : idVal.toLowerCase();
       try {
         await cloudPersistenceReady;
-        var authEmail = idVal.indexOf('@') === -1
-          ? idVal.toLowerCase() + '@tbpay.local'
-          : idVal.toLowerCase();
         var credential = await cloudAuth.signInWithEmailAndPassword(authEmail, passVal);
         var profileSnapshot = await cloudStore.collection('users').doc(credential.user.uid).get();
         if (!profileSnapshot.exists) {
@@ -2092,12 +2093,18 @@
           await cloudAuth.signOut();
         }
         var signInErrorCode = error && error.code ? ' (' + error.code + ')' : '';
-        var signInMessage = error.message && (
+        var knownSetupError = error.message && (
           error.message.indexOf('Your Supabase user profile has not been provisioned.') === 0 ||
+          error.message.indexOf('Your Supabase user profile has an invalid role.') === 0 ||
+          error.message.indexOf('Your merchant profile is missing its merchantId.') === 0 ||
+          error.message.indexOf('Your merchant record has not been provisioned.') === 0 ||
           error.message.indexOf('Supabase denied ') === 0
-        )
+        );
+        var signInMessage = knownSetupError
           ? error.message
-          : 'Sign-in failed. Check your email, password, and Supabase user profile.';
+          : merchantIdLogin && error.code === 'invalid_credentials'
+            ? 'Invalid Merchant ID or password. Merchant ID sign-in uses Supabase Auth email ' + authEmail + '; verify that this account and its tbpay_profiles merchant mapping exist.'
+            : 'Sign-in failed. Check your email, password, and Supabase user profile.';
         showToast(signInMessage + signInErrorCode, true);
         refreshCaptcha();
       }
